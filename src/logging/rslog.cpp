@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <fstream>
@@ -6,6 +7,8 @@
 #include <memory>
 #include <mutex>
 #include <typeinfo>
+#include <utility>
+#include <vector>
 
 #include <cerrno>
 #include <cstring>
@@ -18,6 +21,7 @@
 #include <aws/core/utils/FileSystemUtils.h>
 #include <aws/core/utils/logging/AWSLogging.h>
 #include <aws/core/utils/logging/DefaultLogSystem.h>
+#include <aws/core/utils/logging/FormattedLogSystem.h>
 #include <aws/core/utils/logging/LogMacros.h>
 #include <aws/core/utils/logging/LogSystemInterface.h>
 #include <aws/core/utils/memory/stl/AWSString.h>
@@ -103,6 +107,94 @@ class NullLogSystem : public AwsLogging::LogSystemInterface {
     void Flush() override {}
 };
 
+// The file logger. Lines already formatted, such as those a capture kept, can
+// be queued to it, so they reach the file through its own writer.
+class RsFileLogSystem : public AwsLogging::DefaultLogSystem {
+  public:
+    using AwsLogging::DefaultLogSystem::DefaultLogSystem;
+
+    void writeFormatted(Aws::String &&statement) {
+        ProcessFormattedStatement(std::move(statement));
+    }
+};
+
+// Keeps the lines logged before the first connect in memory, formatted as a
+// file logger would write them, so that connect can write them into its log.
+// Lines at or below the level of the logger it replaced still go to that
+// logger, so the global log is unchanged.
+class CaptureLogSystem : public AwsLogging::FormattedLogSystem {
+  public:
+    CaptureLogSystem(std::shared_ptr<AwsLogging::LogSystemInterface> const &inner,
+                     AwsLogging::LogLevel level)
+        : FormattedLogSystem(level), m_inner(inner) {}
+
+    void LogStream(AwsLogging::LogLevel logLevel, const char *tag,
+                   const Aws::OStringStream &messageStream) override {
+        if (m_inner != nullptr && logLevel <= m_inner->GetLogLevel()) {
+            m_inner->LogStream(logLevel, tag, messageStream);
+        }
+        FormattedLogSystem::LogStream(logLevel, tag, messageStream);
+    }
+
+    void Flush() override {
+        if (m_inner != nullptr) {
+            m_inner->Flush();
+        }
+    }
+
+    // The logger this capture replaced; null if logging was off.
+    std::shared_ptr<AwsLogging::LogSystemInterface> const &inner() const {
+        return m_inner;
+    }
+
+    // Returns the kept lines, oldest first, and keeps no more.
+    std::vector<std::pair<int, std::string>> take() {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        std::vector<std::pair<int, std::string>> lines;
+        lines.swap(m_lines);
+        m_bytes = 0;
+        return lines;
+    }
+
+  protected:
+    void ProcessFormattedStatement(Aws::String &&statement) override {
+        try {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (m_lines.size() >= kMaxLines ||
+                m_bytes + statement.size() > kMaxBytes) {
+                return;
+            }
+            m_bytes += statement.size();
+            m_lines.emplace_back(levelOf(statement),
+                                 std::string(statement.c_str(), statement.size()));
+        } catch (std::exception const &) {
+            // A line that cannot be kept is dropped.
+        }
+    }
+
+  private:
+    // The level a line was logged at, from the "[LEVEL]" that starts it.
+    static int levelOf(Aws::String const &statement) {
+        static std::pair<char const *, int> const kNames[]{
+            {"[FATAL]", LOG_LEVEL_FATAL}, {"[ERROR]", LOG_LEVEL_ERROR},
+            {"[WARN]", LOG_LEVEL_WARN},   {"[INFO]", LOG_LEVEL_INFO},
+            {"[DEBUG]", LOG_LEVEL_DEBUG}, {"[TRACE]", LOG_LEVEL_TRACE}};
+        for (auto const &name : kNames) {
+            if (statement.compare(0, strlen(name.first), name.first) == 0) {
+                return name.second;
+            }
+        }
+        return LOG_LEVEL_TRACE;
+    }
+
+    static constexpr size_t kMaxLines{1000};
+    static constexpr size_t kMaxBytes{512 * 1024};
+    std::shared_ptr<AwsLogging::LogSystemInterface> const m_inner;
+    std::mutex m_mtx;
+    std::vector<std::pair<int, std::string>> m_lines;
+    size_t m_bytes{0};
+};
+
 // Logger system manager. Its scope is local to ODBC log lines only.
 struct RsLogManager {
     typedef std::shared_ptr<AwsLogging::LogSystemInterface> LogInterfacePtr;
@@ -175,19 +267,27 @@ struct RsLogManager {
         if (!(stream && stream->good())) {
             return nullptr;
         }
-        return Aws::MakeShared<AwsLogging::DefaultLogSystem>(
+        return Aws::MakeShared<RsFileLogSystem>(
             "ODBC2LOG", (AwsLogging::LogLevel)(iTraceLevel), stream);
     }
 
   public:
     RsLogManager() { rsLogVars = getGlobalLogVars(); }
 
-    // (Re)initialize the logger: build outside the lock, swap under it, drop
-    // the old one after unlocking (its dtor joins a writer thread).
-    virtual void initializeAWSLogging(RS_LOG_VARS *rsLogVars_ = nullptr) {
+    /**
+     * @brief Builds a logger from the given settings and makes it the active
+     *        one. The logger is built outside the lock and swapped in under
+     *        it. The previous logger is destroyed after the lock is released,
+     *        because its destructor waits for its writer thread to finish.
+     * @param rsLogVars_ The settings to build from; nullptr uses rsLogVars.
+     * @return true if the logger built from the settings is now active; false
+     *         if there are no settings or the logger could not be built, in
+     *         which case the previous logger stays active.
+     */
+    virtual bool initializeAWSLogging(RS_LOG_VARS *rsLogVars_ = nullptr) {
         rsLogVars_ = rsLogVars_ ? rsLogVars_ : rsLogVars;
         if (!rsLogVars_) {
-            return;
+            return false;
         }
         LogInterfacePtr next =
             initLogInterface(rsLogVars_->iTraceLevel, rsLogVars_->szTraceFile);
@@ -205,6 +305,47 @@ struct RsLogManager {
                                         : (int)LOG_LEVEL_OFF,
                               std::memory_order_relaxed);
         }
+        return next != nullptr;
+    }
+
+    /**
+     * @brief Builds a logger from the given settings; nothing is swapped.
+     * @return The logger, or nullptr if it could not be built.
+     */
+    LogInterfacePtr buildLogInterface(RS_LOG_VARS const &vars) {
+        return initLogInterface(vars.iTraceLevel, vars.szTraceFile);
+    }
+
+    /**
+     * @brief Makes next the active logger.
+     * @return The previous logger, for the caller to drop outside its locks.
+     */
+    LogInterfacePtr swapInLogInterface(LogInterfacePtr const &next) {
+        LogInterfacePtr old;
+        std::lock_guard<std::mutex> lk(logMtx);
+        old = std::move(logSystem);
+        logSystem = next;
+        cachedLevel.store((int)logSystem->GetLogLevel(),
+                          std::memory_order_relaxed);
+        return old;
+    }
+
+    /**
+     * @brief Makes next the active logger if expected is the active one.
+     * @return The previous logger, or nullptr if expected was not active.
+     */
+    LogInterfacePtr replaceIfActive(LogInterfacePtr const &expected,
+                                    LogInterfacePtr const &next) {
+        LogInterfacePtr old;
+        std::lock_guard<std::mutex> lk(logMtx);
+        if (logSystem != expected) {
+            return nullptr;
+        }
+        old = std::move(logSystem);
+        logSystem = next;
+        cachedLevel.store((int)logSystem->GetLogLevel(),
+                          std::memory_order_relaxed);
+        return old;
     }
 
     virtual void ShutdownAWSLogging() {
@@ -229,13 +370,19 @@ struct RsLogManager {
 
 // Use this if you'd like to connect to universal AWSLogsystem
 struct AwsLogManager : public RsLogManager {
-    virtual void initializeAWSLogging(RS_LOG_VARS *rsLogVars_ = nullptr) {
+    /**
+     * @brief Passes a logger built from the given settings to the AWS SDK.
+     * @param rsLogVars_ The settings to build from; nullptr uses rsLogVars.
+     * @return false if there are no settings, true otherwise.
+     */
+    virtual bool initializeAWSLogging(RS_LOG_VARS *rsLogVars_ = nullptr) {
         rsLogVars_ = rsLogVars_ ? rsLogVars_ : rsLogVars;
         if (!rsLogVars_) {
-            return;
+            return false;
         }
         AwsLogging::InitializeAWSLogging(
             initLogInterface(rsLogVars_->iTraceLevel, rsLogVars_->szTraceFile));
+        return true;
     }
 
     virtual void ShutdownAWSLogging() { AwsLogging::ShutdownAWSLogging(); }
@@ -244,12 +391,11 @@ struct AwsLogManager : public RsLogManager {
 typedef RsLogManager LogManagerType;
 static LogManagerType rsLogManager;
 
-/*
-Initialize the logging system. Logs can be wrrtten to the file after successful
-completion of this command
-*/
-void initializeAWSLogging() {
-    rsLogManager.initializeAWSLogging();
+/**
+ * @brief Logs a warning when the active logger records DEBUG or more, which
+ *        can include sensitive data.
+ */
+void warnIfSensitiveLogLevel() {
     auto logSystem = rsLogManager.GetLogSystemShared();  // hold a shared owner
     if (logSystem == nullptr) {
         // Logging is disabled; there is no logger to inspect.
@@ -289,8 +435,28 @@ void initializeAWSLogging() {
                     static_cast<int>(logLevel));
     }
 }
-void initializeLoggingWithGlobalLogVars(RS_LOG_VARS *rsLogVars) {
-    rsLogManager.initializeAWSLogging(rsLogVars);
+
+/*
+Initialize the logging system. Logs can be wrrtten to the file after successful
+completion of this command
+*/
+void initializeAWSLogging() {
+    rsLogManager.initializeAWSLogging();
+    warnIfSensitiveLogLevel();
+}
+
+/**
+ * @brief Builds a logger from rsLogVars and makes it the active one.
+ * @param rsLogVars The settings to build it from.
+ * @return true if the logger built from rsLogVars is now active; false if it
+ *         could not be built and the active logger is unchanged.
+ */
+bool initializeLoggingWithGlobalLogVars(RS_LOG_VARS *rsLogVars) {
+    if (!rsLogManager.initializeAWSLogging(rsLogVars)) {
+        return false;
+    }
+    ::warnIfSensitiveLogLevelBestEffort(nullptr);
+    return true;
 }
 
 /*
@@ -338,6 +504,150 @@ void processLogLine(AwsLogging::LogLevel level, const char *filename,
     logSystem->Flush();
 }
 } // namespace internal
+
+struct RsBuiltLogger {
+    std::shared_ptr<AwsLogging::LogSystemInterface> logSystem;
+};
+
+std::shared_ptr<RsBuiltLogger> buildLogger(RS_LOG_VARS const &rsLogVars) {
+    try {
+        std::shared_ptr<AwsLogging::LogSystemInterface> const logSystem{
+            internal::rsLogManager.buildLogInterface(rsLogVars)};
+        if (logSystem == nullptr) {
+            return nullptr;
+        }
+        return std::make_shared<RsBuiltLogger>(RsBuiltLogger{logSystem});
+    } catch (std::exception const &) {
+        // Starting the writer thread or opening the file can throw.
+        return nullptr;
+    }
+}
+
+std::shared_ptr<RsBuiltLogger>
+swapInLogger(std::shared_ptr<RsBuiltLogger> const &logger) {
+    // Made first, so nothing can fail after the swap.
+    std::shared_ptr<RsBuiltLogger> const previous{
+        std::make_shared<RsBuiltLogger>()};
+    previous->logSystem =
+        internal::rsLogManager.swapInLogInterface(logger->logSystem);
+    return previous;
+}
+
+int queueCapturedLines(std::shared_ptr<RsBuiltLogger> const &logger,
+                       std::vector<std::pair<int, std::string>> const &lines,
+                       int alreadyWritten) {
+    try {
+        auto const file{std::dynamic_pointer_cast<internal::RsFileLogSystem>(
+            (logger != nullptr) ? logger->logSystem : nullptr)};
+        if (file == nullptr) {
+            return 0;
+        }
+        int const level{(int)file->GetLogLevel()};
+        int queued{0};
+        for (auto const &line : lines) {
+            if (line.first <= level && line.first > alreadyWritten) {
+                Aws::String statement(line.second.c_str(), line.second.size());
+                if (statement.empty() || statement.back() != '\n') {
+                    statement += '\n';
+                }
+                file->writeFormatted(std::move(statement));
+                ++queued;
+            }
+        }
+        return (queued > 0) ? 1 : 0;
+    } catch (std::exception const &) {
+        return 0;
+    }
+}
+
+bool warnIfSensitiveLogLevelBestEffort(void (*warn)()) {
+    try {
+        if (warn != nullptr) {
+            warn();
+        } else {
+            internal::warnIfSensitiveLogLevel();
+        }
+        return true;
+    } catch (std::exception const &) {
+        // The logger change the warning follows is already in use.
+        return false;
+    }
+}
+
+namespace {
+// The capture started at driver load; null once the first connect ended it.
+std::shared_ptr<internal::CaptureLogSystem> gPreConnectCapture;
+std::mutex gPreConnectCaptureMtx;
+// True while a capture is on, so a connect without one takes no lock.
+std::atomic<bool> gPreConnectCaptureOn{false};
+} // namespace
+
+void startPreConnectCapture(int level) {
+    try {
+        std::shared_ptr<AwsLogging::LogSystemInterface> previous;
+        std::lock_guard<std::mutex> lk(gPreConnectCaptureMtx);
+        if (gPreConnectCapture != nullptr) {
+            return;
+        }
+        auto const capture{Aws::MakeShared<internal::CaptureLogSystem>(
+            "ODBC2LOG", internal::rsLogManager.GetLogSystemShared(),
+            (AwsLogging::LogLevel)(std::min)((std::max)(level, LOG_LEVEL_FATAL),
+                                             LOG_LEVEL_TRACE))};
+        gPreConnectCapture = capture;
+        previous = internal::rsLogManager.swapInLogInterface(capture);
+        gPreConnectCaptureOn.store(true);
+    } catch (std::exception const &) {
+        // Without a capture, logging stays off as it was.
+    }
+}
+
+std::vector<std::pair<int, std::string>> endPreConnectCapture(
+    int *pInnerLevel, std::shared_ptr<void> *pRelease) {
+    if (pInnerLevel != nullptr) {
+        *pInnerLevel = LOG_LEVEL_OFF;
+    }
+    if (!gPreConnectCaptureOn.load()) {
+        return {};
+    }
+    try {
+        // Declared before the lock, so the loggers they hold last are dropped
+        // after the lock is released.
+        std::shared_ptr<AwsLogging::LogSystemInterface> previous;
+        std::shared_ptr<AwsLogging::LogSystemInterface> back;
+        std::shared_ptr<internal::CaptureLogSystem> capture;
+        std::lock_guard<std::mutex> lk(gPreConnectCaptureMtx);
+        if (gPreConnectCapture == nullptr) {
+            return {};
+        }
+        auto const held{std::make_shared<
+            std::vector<std::shared_ptr<AwsLogging::LogSystemInterface>>>()};
+        held->reserve(3);
+        // Logging goes back to the logger the capture replaced, unless another
+        // logger has replaced the capture already. A throw before the capture
+        // is cleared leaves it on for the next connect to end.
+        back = (gPreConnectCapture->inner() != nullptr)
+                   ? gPreConnectCapture->inner()
+                   : Aws::MakeShared<internal::NullLogSystem>("ODBC2LOG");
+        previous = internal::rsLogManager.replaceIfActive(gPreConnectCapture,
+                                                          back);
+        capture = std::move(gPreConnectCapture);
+        gPreConnectCapture = nullptr;
+        gPreConnectCaptureOn.store(false);
+        if (pInnerLevel != nullptr) {
+            *pInnerLevel = (int)back->GetLogLevel();
+        }
+        std::vector<std::pair<int, std::string>> lines{capture->take()};
+        if (pRelease != nullptr) {
+            held->push_back(std::move(previous));
+            held->push_back(std::move(back));
+            held->push_back(std::move(capture));
+            *pRelease = held;
+        }
+        return lines;
+    } catch (std::exception const &) {
+        return {};
+    }
+}
 
 #define RS_LOG_MACRO(LEVEL)                                                    \
     if (internal::GetCachedLevel() < (int)(LEVEL))                             \
@@ -410,11 +720,15 @@ RS_LOG_VARS *getGlobalLogVars() {
 
 void initializeLogging() { internal::initializeAWSLogging(); }
 
-void initializeLoggingWithGlobalLogVars(RS_LOG_VARS *rsLogVars) {
-    internal::initializeLoggingWithGlobalLogVars(rsLogVars);
+int initializeLoggingWithGlobalLogVars(RS_LOG_VARS *rsLogVars) {
+    return internal::initializeLoggingWithGlobalLogVars(rsLogVars) ? 1 : 0;
 }
 
-void shutdownLogging() { internal::ShutdownAWSLogging(); }
+void shutdownLogging() {
+    // A capture that no connect ended still owns the logger it replaced.
+    endPreConnectCapture();
+    internal::ShutdownAWSLogging();
+}
 
 // Legacy mapping
 int getRsLoglevel() {

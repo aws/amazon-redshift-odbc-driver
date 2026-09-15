@@ -3393,3 +3393,86 @@ TEST(DsnSetupSslKeys, other_attributes_are_unaffected)
     EXPECT_TRUE(rs_dsn_ssl_key_is_named("TLSMethod", 0, 0))
         << "only the two SSL mode keys are gated";
 }
+
+// The same fixture writes the DSN; readLogSettingsFromDsn reads its own
+// LogLevel and LogPath, as a connect does when it starts (startLogChange).
+using DsnLogKeysTest = SslModeDsnTest;
+
+// A LogLevel that fills the buffer used to be left unterminated on Linux, so
+// parsing it read past the buffer.
+TEST_F(DsnLogKeysTest, a_DSN_LogLevel_that_fills_the_buffer_is_ignored) {
+    std::string const fills(MAX_NUMBER_BUF_LEN, '6');
+    readDsn("longlevel", "[longlevel]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                         "Database=d\nLogLevel=" + fills + "\n");
+    int const ignored{readLogSettingsFromDsn(pConn->pConnectProps->szDSN, pConn->pConnectProps)};
+#ifdef WIN32
+    // Windows returns no value for one longer than the buffer.
+    EXPECT_EQ(ignored, 0) << "ignored bits: " << ignored;
+#else
+    EXPECT_EQ(ignored, RS_DSN_LOG_LEVEL_TOO_LONG)
+        << "the cut-off LogLevel is not reported as too long";
+#endif
+    EXPECT_EQ(pConn->pConnectProps->iLogLevel, -1) << "a cut-off LogLevel was used";
+}
+
+// A LogLevel one character shorter than the buffer is read; one that fills it
+// is not.
+TEST_F(DsnLogKeysTest, a_DSN_LogLevel_at_the_buffer_boundary) {
+    // MAX_NUMBER_BUF_LEN - 2 characters still fit, so the level is read.
+    std::string const fits = std::string(MAX_NUMBER_BUF_LEN - 3, '0') + "6";
+    readDsn("edgelevel", "[edgelevel]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                         "Database=d\nLogLevel=" + fits + "\n");
+    EXPECT_EQ(readLogSettingsFromDsn(pConn->pConnectProps->szDSN, pConn->pConnectProps), 0) << "value: " << fits;
+    EXPECT_EQ(pConn->pConnectProps->iLogLevel, 6) << "value: " << fits;
+
+    // One more character fills the buffer, so it is no longer trusted.
+    std::string const fills = std::string(MAX_NUMBER_BUF_LEN - 2, '0') + "6";
+    pConn->pConnectProps->iLogLevel = -1;
+    readDsn("edgelevel", "[edgelevel]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                         "Database=d\nLogLevel=" + fills + "\n");
+    EXPECT_EQ(readLogSettingsFromDsn(pConn->pConnectProps->szDSN, pConn->pConnectProps), RS_DSN_LOG_LEVEL_TOO_LONG) << "value: " << fills;
+    EXPECT_EQ(pConn->pConnectProps->iLogLevel, -1) << "value: " << fills;
+}
+
+// A LogPath that fills the buffer may be cut off, so it is ignored.
+TEST_F(DsnLogKeysTest, a_DSN_LogPath_that_fills_the_buffer_is_ignored) {
+    std::string const fills(MAX_LOG_PATH_LEN, 'p');
+    readDsn("longpath", "[longpath]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\nLogPath=" + fills + "\n");
+    int const ignored{readLogSettingsFromDsn(pConn->pConnectProps->szDSN, pConn->pConnectProps)};
+#ifdef WIN32
+    // Windows returns no value for one longer than the buffer.
+    EXPECT_EQ(ignored, 0) << "ignored bits: " << ignored;
+#else
+    EXPECT_EQ(ignored, RS_DSN_LOG_PATH_IGNORED)
+        << "the cut-off LogPath is not reported as ignored";
+#endif
+    EXPECT_STREQ(pConn->pConnectProps->szLogPath, "") << "a cut-off LogPath was used";
+}
+
+// A DSN LogPath too long for the log file name is ignored.
+TEST_F(DsnLogKeysTest, a_DSN_LogPath_too_long_for_the_log_file_is_ignored) {
+    std::string const tooLong(RS_MAX_TRACE_FILE_LEN, 'p');
+    readDsn("longfile", "[longfile]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\nLogPath=" + tooLong + "\n");
+    EXPECT_EQ(readLogSettingsFromDsn(pConn->pConnectProps->szDSN, pConn->pConnectProps), RS_DSN_LOG_PATH_IGNORED)
+        << "the LogPath too long for the log file is not reported as ignored";
+    EXPECT_STREQ(pConn->pConnectProps->szLogPath, "") << "a LogPath too long for the log file was used";
+}
+
+// The same fixture resets the connection's LogLevel and LogPath.
+using LogSettingsResetTest = SslModeResetTest;
+
+// A reused HDBC must not carry the previous connection's LogLevel and LogPath
+// into the next connect.
+TEST_F(LogSettingsResetTest, reset_clears_a_previous_connections_log_settings) {
+    pConn->pConnectProps->iLogLevel = LOG_LEVEL_TRACE;
+    snprintf(pConn->pConnectProps->szLogPath, MAX_LOG_PATH_LEN, "%s", "/tmp/previous");
+
+    pConn->resetConnectProps();
+
+    EXPECT_EQ(pConn->pConnectProps->iLogLevel, -1)
+        << "A reused handle must not inherit the previous connection's LogLevel";
+    EXPECT_STREQ(pConn->pConnectProps->szLogPath, "")
+        << "A reused handle must not inherit the previous connection's LogPath";
+}

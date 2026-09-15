@@ -17,13 +17,16 @@ typedef int pid_t;
 #include <unistd.h>
 #endif
 
+// Size of RS_LOG_VARS::szTraceFile, including the terminating null.
+#define RS_MAX_TRACE_FILE_LEN 300
+
 /*
  * Global log state.
  * Important for producing/consuming settings across modules
  */
 struct RS_LOG_VARS {
     int iTraceLevel;                // Trace level
-    char szTraceFile[300];          // Trace file name
+    char szTraceFile[RS_MAX_TRACE_FILE_LEN]; // Trace file name
     int isInitialized;
     //Deprecated
     FILE *fpTrace;                  // Trace file handle
@@ -34,11 +37,26 @@ struct RS_LOG_VARS {
 extern "C" {
 #endif
 void initializeLogging();
-void initializeLoggingWithGlobalLogVars(struct RS_LOG_VARS *rsLogVars);
+/**
+ * @brief Builds a logger from rsLogVars and makes it the active one.
+ * @param rsLogVars The settings to build it from.
+ * @return 1 if the logger built from rsLogVars is now active; 0 if it could
+ *         not be built (for example, the log file cannot be opened) and the
+ *         active logger is unchanged.
+ */
+int initializeLoggingWithGlobalLogVars(struct RS_LOG_VARS *rsLogVars);
 void shutdownLogging();
 int getRsLoglevel();
 void setRsLogLevel(int level);
 struct RS_LOG_VARS *getGlobalLogVars();
+/**
+ * @brief Keeps the lines logged at or below level from now until the first
+ *        connect in memory, so that connect can write them into its own log.
+ *        Called at driver load when a DSN sets a LogLevel above the global
+ *        one, or sets its own LogPath. Does not throw.
+ * @param level The highest level kept, such as the highest DSN LogLevel.
+ */
+void startPreConnectCapture(int level);
 
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -69,6 +87,71 @@ This function is only provided for backward compatibility. It is expensive and t
 #define RS_STREAM_LOG_TRACE(...) RS_STREAM_LOG_TRACE_(__FILE__, __LINE__, __FUNCTION__, __VA_ARGS__);
 #ifdef __cplusplus
 }
+
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+/*
+A logger built from settings but not yet in use, so a caller can build it
+without holding its own lock (opening the log file can be slow) and swap it in
+under the lock.
+*/
+struct RsBuiltLogger;
+
+/**
+ * @brief Builds a logger from rsLogVars. Does not throw.
+ * @return The logger, or nullptr if it could not be built.
+ */
+std::shared_ptr<RsBuiltLogger> buildLogger(RS_LOG_VARS const &rsLogVars);
+
+/**
+ * @brief Makes logger the active one. Can throw only before the active logger
+ *        changes.
+ * @return The logger that was active. Drop it after releasing any lock: its
+ *         destructor waits for its writer thread to finish.
+ */
+std::shared_ptr<RsBuiltLogger> swapInLogger(std::shared_ptr<RsBuiltLogger> const &logger);
+
+/**
+ * @brief Warns if the active logger's level can capture sensitive data. Call
+ *        it after the logger and its RS_LOG_VARS are in use: a failure in the
+ *        warning is ignored. Does not throw.
+ * @param warn The warning step; nullptr runs the driver's warning.
+ * @return true if the warning step finished, false if it threw.
+ */
+bool warnIfSensitiveLogLevelBestEffort(void (*warn)());
+
+/**
+ * @brief Ends the capture started by startPreConnectCapture, so logging goes
+ *        back to the logger it replaced. Does not throw.
+ * @param pInnerLevel If not nullptr, receives the level of the logger the
+ *        capture replaced, so the caller knows which lines that logger wrote;
+ *        LOG_LEVEL_OFF if there was none.
+ * @param pRelease If not nullptr, receives the loggers the capture held, so a
+ *        caller holding a lock can drop them after releasing it.
+ * @return The lines logged during the capture, oldest first, each with the
+ *         level it was logged at; empty if there was no capture.
+ */
+std::vector<std::pair<int, std::string>> endPreConnectCapture(
+    int *pInnerLevel = nullptr, std::shared_ptr<void> *pRelease = nullptr);
+
+/**
+ * @brief Queues lines a capture kept to logger, ahead of anything it logs
+ *        later, so they reach its file through its own writer. Call it before
+ *        the logger is swapped in. Only lines at or below the logger's level
+ *        and above alreadyWritten are queued. Does not throw.
+ * @param logger A logger from buildLogger; one that writes no file queues
+ *        nothing.
+ * @param lines The lines endPreConnectCapture returned.
+ * @param alreadyWritten The level up to which the lines are in the file
+ *        already; LOG_LEVEL_OFF for none.
+ * @return 1 if any line was queued, 0 otherwise.
+ */
+int queueCapturedLines(std::shared_ptr<RsBuiltLogger> const &logger,
+                       std::vector<std::pair<int, std::string>> const &lines,
+                       int alreadyWritten);
 #endif
 
 // Recognized log levels

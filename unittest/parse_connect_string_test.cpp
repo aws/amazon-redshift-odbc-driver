@@ -150,3 +150,46 @@ TEST_F(ParseConnectStringTest, SslModeAtIdentifierLengthBoundaryNamesNoMode) {
     EXPECT_STREQ(conn->pConnectProps->szSslMode, "verify-full");
     EXPECT_EQ(conn->pConnectProps->iSslMismatchPolicy, PQ_SSL_MISMATCH_STRICT);
 }
+
+// A connection-string LogPath too long for the log file name is ignored, so a
+// LogPath already read from the DSN stays; the longest one that fits is used.
+TEST_F(ParseConnectStringTest, OverlongLogPathKeepsTheDsnLogPath) {
+    size_t const longest{RS_MAX_TRACE_FILE_LEN - 1 - strlen(PATH_SEPARATOR) -
+                         strlen(TRACE_FILE_NAME)};
+    snprintf(conn->pConnectProps->szLogPath, MAX_LOG_PATH_LEN, "%s", "/dsn");
+    std::string tooLong{"LogPath=" + std::string(longest + 1, 'a')};
+    conn->parseConnectString(const_cast<char *>(tooLong.c_str()), SQL_NTS,
+                             FALSE /* append */, FALSE /* onlyDSN */);
+    EXPECT_STREQ(conn->pConnectProps->szLogPath, "/dsn");
+
+    std::string const path(longest, 'b');
+    std::string fits{"LogPath=" + path};
+    conn->parseConnectString(const_cast<char *>(fits.c_str()), SQL_NTS,
+                             FALSE /* append */, FALSE /* onlyDSN */);
+    EXPECT_STREQ(conn->pConnectProps->szLogPath, path.c_str());
+}
+
+// A valid connection-string LogLevel replaces a different LogLevel already
+// read from the DSN.
+TEST_F(ParseConnectStringTest, ValidLogLevelOverridesTheDsnLogLevel) {
+    conn->pConnectProps->iLogLevel = 1;
+    std::string connStr{"LogLevel=6"};
+    conn->parseConnectString(const_cast<char *>(connStr.c_str()), SQL_NTS,
+                             FALSE /* append */, FALSE /* onlyDSN */);
+    EXPECT_EQ(conn->pConnectProps->iLogLevel, 6)
+        << "the connection-string LogLevel did not replace the DSN's";
+}
+
+// An invalid connection-string LogLevel is ignored, so the LogLevel already
+// read from the DSN stays.
+TEST_F(ParseConnectStringTest, InvalidLogLevelKeepsTheDsnLogLevel) {
+    for (char const *value : {"abc", "100", "-1", "6x", ""}) {
+        SCOPED_TRACE(value);
+        conn->pConnectProps->iLogLevel = 4;
+        std::string connStr{std::string("LogLevel=") + value};
+        conn->parseConnectString(const_cast<char *>(connStr.c_str()), SQL_NTS,
+                                 FALSE /* append */, FALSE /* onlyDSN */);
+        EXPECT_EQ(conn->pConnectProps->iLogLevel, 4)
+            << "LogLevel=" << value << " replaced the DSN's LogLevel";
+    }
+}

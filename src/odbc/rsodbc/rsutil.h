@@ -369,12 +369,36 @@ void uninitTrace();
 // Set trace level and trace file info.
 void setTraceLevelAndFile(int iTracelLevel, char *pTraceFile);
 
-// Set trace level and trace file info from connection string properties.
-// Return 0 if respective properties exist and processed, 1 otherwise.
-int readAndSetLogInfoFromConnectionString(RS_CONNECT_PROPS_INFO *pConnectProps);
+// Determine the log settings a connection asks for into pTarget, starting from
+// the current ones. Return 0 if pTarget changed, 1 otherwise.
+int resolveLogSettings(RS_CONNECT_PROPS_INFO const *pConnectProps,
+                       RS_LOG_VARS *pTarget);
+// Parse a LogLevel value from 0 to 6; return -1 if it is not one.
+int parseLogLevelValue(char const *pVal);
+// Return 1 if a LogPath leaves room for the log file name, 0 otherwise.
+int isLogPathUsable(char const *pPath);
+// Bits readLogSettingsFromDsn returns for the DSN values it ignored.
+#define RS_DSN_LOG_LEVEL_IGNORED 1
+#define RS_DSN_LOG_PATH_IGNORED 2
+#define RS_DSN_LOG_LEVEL_TOO_LONG 4
+// Read a DSN's own LogLevel and LogPath into pConnectProps; a value that is not
+// valid or too long is ignored. Return the RS_DSN_LOG_* bits of the values
+// ignored.
+int readLogSettingsFromDsn(char *szDSN, RS_CONNECT_PROPS_INFO *pConnectProps);
+// Return the highest LogLevel a DSN sets (odbc.ini named by ODBCINI, or the
+// ODBC.INI registry keys on Windows), or 0 if none does. If pAnyLogPath is not
+// nullptr, set it to 1 if a DSN sets a LogPath, 0 otherwise.
+int highestDsnLogLevel(int *pAnyLogPath);
+// Record the current global log settings as the ones a failed connect goes
+// back to.
+void captureLogBaseline(void);
 
-// Initialize tracing system from connection string properties.
-void initTraceFromConnectionString(RS_CONNECT_PROPS_INFO *pConnectProps);
+// Apply a connection's log settings; the logger is rebuilt first, and the
+// settings change only if that worked.
+RS_LOG_CHANGE initTraceFromConnectionString(RS_CONNECT_PROPS_INFO *pConnectProps);
+// End a connect's change: a success makes its settings the ones to go back to;
+// a failure of the newest connect goes back to them.
+void endLogChange(RS_LOG_CHANGE const *pChange, int connected);
 
 std::string& rtrim(std::string& s);
 // trim from beginning of string (left)

@@ -1,8 +1,10 @@
 #include "common.h"
 #include "rsutil.h"
 #include "rsunicode.h"
+#include <rslog.h>
 #include <sstream>
 #include <string>
+#include <cstdio>
 #include <cstring>
 #include <climits>
 #include <iomanip>
@@ -9287,4 +9289,168 @@ TEST_F(ParseConnectionStringTest, MalformedStringReturnsUsableMap) {
             m["uid"];
         }) << "lookups on the result of a malformed string threw";
     }
+}
+
+// resolveLogSettings determines a connection's LogLevel and LogPath; a setting
+// the connection does not set keeps its current value.
+
+class LogInfoPrecedence : public testing::Test {
+  protected:
+    static constexpr int kUnset{-1}; // The iLogLevel value meaning "not set".
+
+    void SetUp() override { m_saved = *getGlobalLogVars(); }
+
+    // Restore the process-wide settings and the baseline captured from them.
+    void TearDown() override {
+        *getGlobalLogVars() = m_saved;
+        captureLogBaseline();
+    }
+
+    // Set the global settings and capture them as the baseline, as the driver
+    // does when it loads, so the tests do not depend on their order.
+    void SetGlobal(int level, char const *file) {
+        getGlobalLogVars()->iTraceLevel = level;
+        snprintf(getGlobalLogVars()->szTraceFile,
+                 sizeof(getGlobalLogVars()->szTraceFile), "%s",
+                 file ? file : "");
+        captureLogBaseline();
+    }
+
+    RS_LOG_VARS m_saved{};
+
+    // Resolve a connection's level and path, keep the result as the global
+    // settings, as a successful logger rebuild does, and return the result
+    // code. Pass kUnset to leave the level unset and nullptr to leave the path
+    // unset.
+    int ApplyConn(int level, char const *path) {
+        RS_CONNECT_PROPS_INFO props; // iLogLevel is -1 and szLogPath empty.
+        if (level != kUnset) {
+            props.iLogLevel = level;
+        }
+        if (path) {
+            snprintf(props.szLogPath, sizeof(props.szLogPath), "%s", path);
+        }
+        RS_LOG_VARS target{*getGlobalLogVars()};
+        int const rc{resolveLogSettings(&props, &target)};
+        *getGlobalLogVars() = target;
+        return rc;
+    }
+
+    int GlobalLevel() const { return getGlobalLogVars()->iTraceLevel; }
+    char const *GlobalFile() const { return getGlobalLogVars()->szTraceFile; }
+    bool GlobalFileContains(std::string const &s) const {
+        return std::string(GlobalFile()).find(s) != std::string::npos;
+    }
+};
+
+// A connection that sets no LogLevel or LogPath keeps the global settings.
+TEST_F(LogInfoPrecedence, unset_props_do_not_override_global) {
+    SetGlobal(2, "/var/log/redshift_odbc.log");
+    EXPECT_EQ(ApplyConn(kUnset, nullptr), 1)
+        << "unset properties must not override the global settings";
+    EXPECT_EQ(GlobalLevel(), 2) << "unset properties overwrote the global level";
+    EXPECT_STREQ(GlobalFile(), "/var/log/redshift_odbc.log")
+        << "unset properties overwrote the global LogPath";
+}
+
+// A LogLevel and LogPath the connection sets override the global ones, and the
+// same request again reports no change, so the logger is not rebuilt on every
+// connect.
+TEST_F(LogInfoPrecedence, set_props_override_then_idempotent) {
+    SetGlobal(1, "/old/redshift_odbc.log");
+    // A counter makes the path unique without getpid(), which is POSIX-only.
+    // The path is only compared, never opened.
+    static int seq = 0;
+    char path[64];
+    snprintf(path, sizeof(path), "/tmp/rslog_prec_%d", seq++);
+
+    EXPECT_EQ(ApplyConn(6, path), 0) << "a LogLevel and LogPath that are set must apply";
+    EXPECT_EQ(GlobalLevel(), 6) << "the set LogLevel was not applied";
+    EXPECT_TRUE(GlobalFileContains(path)) << GlobalFile();
+    EXPECT_TRUE(GlobalFileContains(TRACE_FILE_NAME)) << GlobalFile();
+
+    EXPECT_EQ(ApplyConn(6, path), 1) << "unchanged settings must not rebuild the logger";
+}
+
+// A LogLevel change with LogPath unset changes only the level, not the file.
+TEST_F(LogInfoPrecedence, level_only_change_leaves_file) {
+    SetGlobal(1, "/x/redshift_odbc.log");
+    EXPECT_EQ(ApplyConn(5, nullptr), 0) << "a level-only change must apply";
+    EXPECT_EQ(GlobalLevel(), 5) << "the new level was not applied";
+    EXPECT_STREQ(GlobalFile(), "/x/redshift_odbc.log")
+        << "a level-only change must not change the file";
+}
+
+// A LogPath too long for szTraceFile counts as unset: the current file is
+// kept, and the connection's level still applies, including LogLevel=0.
+TEST_F(LogInfoPrecedence, over_long_log_path_is_ignored_and_the_level_applies) {
+    SetGlobal(2, "/z/redshift_odbc.log");
+    // szTraceFile holds LogPath, a separator and TRACE_FILE_NAME, plus the
+    // terminating null, in RS_MAX_TRACE_FILE_LEN bytes.
+    size_t const longestPath{RS_MAX_TRACE_FILE_LEN - 1 - strlen(PATH_SEPARATOR) -
+                             strlen(TRACE_FILE_NAME)};
+    std::string const tooLong(RS_MAX_TRACE_FILE_LEN, 'a');
+    EXPECT_EQ(ApplyConn(0, tooLong.c_str()), 0)
+        << "LogLevel=0 must apply even with an over-long LogPath";
+    EXPECT_EQ(GlobalLevel(), 0) << "LogLevel=0 was not applied";
+    EXPECT_STREQ(GlobalFile(), "/z/redshift_odbc.log")
+        << "an over-long LogPath changed the file";
+
+    // The longest LogPath that fits applies; one character more does not.
+    std::string const fits(longestPath, 'b');
+    EXPECT_EQ(ApplyConn(6, fits.c_str()), 0)
+        << "a LogPath that still fits must apply";
+    EXPECT_TRUE(GlobalFileContains(fits)) << GlobalFile();
+    std::string const oneTooLong(longestPath + 1, 'c');
+    EXPECT_EQ(ApplyConn(3, oneTooLong.c_str()), 0)
+        << "the level must apply when the LogPath is one character too long";
+    EXPECT_EQ(GlobalLevel(), 3) << "an ignored LogPath stopped the level";
+    EXPECT_TRUE(GlobalFileContains(fits))
+        << "a LogPath one character too long replaced the file: " << GlobalFile();
+}
+
+// A connection that sets neither LogLevel nor LogPath keeps the settings in
+// use, so another open connection's logging is not turned off.
+TEST_F(LogInfoPrecedence, unset_props_keep_the_settings_in_use) {
+    SetGlobal(2, "/global/redshift_odbc.log");
+    ASSERT_EQ(ApplyConn(6, "/dsn_a"), 0);
+    ASSERT_EQ(GlobalLevel(), 6);
+
+    EXPECT_EQ(ApplyConn(kUnset, nullptr), 1)
+        << "a connection without log settings changed logging";
+    EXPECT_EQ(GlobalLevel(), 6) << "the level in use was replaced";
+    EXPECT_TRUE(GlobalFileContains("/dsn_a"))
+        << "the LogPath in use was replaced: " << GlobalFile();
+}
+
+// A connection that sets only LogPath keeps the level in use.
+TEST_F(LogInfoPrecedence, path_only_keeps_the_level_in_use) {
+    SetGlobal(4, "/global/redshift_odbc.log");
+    ASSERT_EQ(ApplyConn(6, "/dsn_a"), 0);
+    EXPECT_EQ(ApplyConn(kUnset, "/dsn_b"), 0);
+    EXPECT_EQ(GlobalLevel(), 6) << "LogPath alone changed the level in use";
+    EXPECT_TRUE(GlobalFileContains("/dsn_b")) << GlobalFile();
+}
+
+// A connection that sets only LogLevel keeps the file in use.
+TEST_F(LogInfoPrecedence, level_only_keeps_the_file_in_use) {
+    SetGlobal(4, "/global/redshift_odbc.log");
+    ASSERT_EQ(ApplyConn(6, "/dsn_a"), 0);
+    EXPECT_EQ(ApplyConn(2, nullptr), 0);
+    EXPECT_EQ(GlobalLevel(), 2) << "the connection's LogLevel was not applied";
+    EXPECT_TRUE(GlobalFileContains("/dsn_a"))
+        << "LogLevel alone changed the file in use: " << GlobalFile();
+}
+
+// LogLevel text is a whole number from 0 to 6; anything else is not a level.
+TEST(LogLevelValue, only_whole_numbers_from_off_to_trace_are_levels) {
+    EXPECT_EQ(parseLogLevelValue("0"), 0);
+    EXPECT_EQ(parseLogLevelValue("6"), 6);
+    EXPECT_EQ(parseLogLevelValue(" 3 "), 3);
+    for (char const *text : {"", " ", "7", "99", "-1", "0x6", "6x", "0oops",
+                             "abc", "1.5", "+2"}) {
+        SCOPED_TRACE(text);
+        EXPECT_EQ(parseLogLevelValue(text), -1);
+    }
+    EXPECT_EQ(parseLogLevelValue(nullptr), -1);
 }

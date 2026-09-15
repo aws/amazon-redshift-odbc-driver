@@ -61,6 +61,18 @@ measure (using logger's timestamp usually available in its log format)
 lifetime of an API call consistently.
 */
 
+// The file and line of the code that calls a Trace function, filled in by
+// the compiler at each call when it supports these builtins; otherwise
+// this header's own location, as before.
+#if defined(__GNUC__) || defined(__clang__) || \
+    (defined(_MSC_VER) && _MSC_VER >= 1926)
+#define RS_TRACE_CALLER_FILE __builtin_FILE()
+#define RS_TRACE_CALLER_LINE __builtin_LINE()
+#else
+#define RS_TRACE_CALLER_FILE __FILE__
+#define RS_TRACE_CALLER_LINE __LINE__
+#endif
+
 class RsTrace {
   private:
     std::string buffer;
@@ -91,8 +103,13 @@ class RsTrace {
   public:
     RsTrace() {}
     ~RsTrace() {}
-    void process() {
-        RS_LOG_DEBUG(TAG, "%s", buffer.c_str());
+    // Logs the trace at the file and line of the code that called the Trace
+    // function, which the compiler passes in at each call
+    // (RS_TRACE_CALLER_FILE and RS_TRACE_CALLER_LINE as default arguments).
+    void process(char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                 int iCallerLine = RS_TRACE_CALLER_LINE) {
+        RS_LOG_DEBUG_(szCallerFile, iCallerLine, __FUNCTION__, TAG, "%s",
+                      buffer.c_str());
     }
 
 protected:
@@ -1115,42 +1132,58 @@ public:
 
 void TraceSQLAllocEnv(int iCallOrRet,
                         SQLRETURN  iRc,
-                        SQLHENV *pphenv);
+                        SQLHENV *pphenv,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLAllocConnect(int iCallOrRet,
                             SQLRETURN  iRc,
                             HENV   phenv,
-                            HDBC   *pphdbc);
+                            HDBC   *pphdbc,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLAllocStmt(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHDBC   phdbc,
-                        SQLHSTMT *pphstmt);
+                        SQLHSTMT *pphstmt,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 
 void TraceSQLFreeEnv(int iCallOrRet,
                         SQLRETURN  iRc,
-                        SQLHENV    phenv);
+                        SQLHENV    phenv,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLFreeConnect(int iCallOrRet,
                             SQLRETURN  iRc,
-                            SQLHDBC    phdbc);
+                            SQLHDBC    phdbc,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLFreeStmt(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT phstmt,
-                        SQLUSMALLINT uhOption);
+                        SQLUSMALLINT uhOption,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLAllocHandle(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLSMALLINT hHandleType,
                             SQLHANDLE pInputHandle, 
-                            SQLHANDLE *ppOutputHandle);
+                            SQLHANDLE *ppOutputHandle,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLFreeHandle(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLSMALLINT hHandleType, 
-                        SQLHANDLE pHandle);
+                        SQLHANDLE pHandle,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLConnect(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1160,11 +1193,15 @@ void TraceSQLConnect(int iCallOrRet,
                         SQLCHAR *szUID, 
                         SQLSMALLINT cchUID,
                         SQLCHAR *szAuthStr, 
-                        SQLSMALLINT cchAuthStr);
+                        SQLSMALLINT cchAuthStr,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLDisconnect(int iCallOrRet,
                         SQLRETURN  iRc,
-                        SQLHDBC phdbc);
+                        SQLHDBC phdbc,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 
 void TraceSQLDriverConnect(int              iCallOrRet,
@@ -1176,7 +1213,9 @@ void TraceSQLDriverConnect(int              iCallOrRet,
                             SQLCHAR       *szConnStrOut,
                             SQLSMALLINT   cbConnStrOut,
                             SQLSMALLINT   *pcbConnStrOut,
-                            SQLUSMALLINT   hDriverCompletion);
+                            SQLUSMALLINT   hDriverCompletion,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBrowseConnect(int              iCallOrRet,
                             SQLRETURN      iRc,
@@ -1185,7 +1224,9 @@ void TraceSQLBrowseConnect(int              iCallOrRet,
                             SQLSMALLINT   cbConnStrIn,
                             SQLCHAR       *szConnStrOut,
                             SQLSMALLINT   cbConnStrOut,
-                            SQLSMALLINT   *pcbConnStrOut);
+                            SQLSMALLINT   *pcbConnStrOut,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLError(int iCallOrRet,
                     SQLRETURN  iRc,
@@ -1196,7 +1237,9 @@ void TraceSQLError(int iCallOrRet,
                     SQLINTEGER *pNativeError,
                     SQLCHAR *pMessageText, 
                     SQLSMALLINT cbLen,
-                    SQLSMALLINT *pcbLen);
+                    SQLSMALLINT *pcbLen,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDiagRec(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1207,7 +1250,9 @@ void TraceSQLGetDiagRec(int iCallOrRet,
                         SQLINTEGER *piNativeError, 
                         SQLCHAR *pMessageText,
                         SQLSMALLINT cbLen, 
-                        SQLSMALLINT *pcbLen);
+                        SQLSMALLINT *pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDiagField(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1217,19 +1262,25 @@ void TraceSQLGetDiagField(int iCallOrRet,
                             SQLSMALLINT hDiagIdentifier,
                             SQLPOINTER  pDiagInfo, 
                             SQLSMALLINT cbLen,
-                            SQLSMALLINT *pcbLen);
+                            SQLSMALLINT *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLTransact(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHENV phenv,
                         SQLHDBC phdbc, 
-                        SQLUSMALLINT hCompletionType);
+                        SQLUSMALLINT hCompletionType,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLEndTran(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLSMALLINT hHandleType, 
                         SQLHANDLE pHandle,
-                        SQLSMALLINT hCompletionType);
+                        SQLSMALLINT hCompletionType,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetInfo(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1237,50 +1288,68 @@ void TraceSQLGetInfo(int iCallOrRet,
                         SQLUSMALLINT hInfoType, 
                         SQLPOINTER pInfoValue,
                         SQLSMALLINT cbLen, 
-                        SQLSMALLINT *pcbLen);
+                        SQLSMALLINT *pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetFunctions(int iCallOrRet, 
                         SQLRETURN  iRc,
                         SQLHDBC phdbc,
                         SQLUSMALLINT uhFunctionId, 
-                        SQLUSMALLINT *puhSupported);
+                        SQLUSMALLINT *puhSupported,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLExecDirect(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT phstmt,
                         SQLCHAR* pCmd,
-                        SQLINTEGER cbLen);
+                        SQLINTEGER cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLExecute(int iCallOrRet,
                     SQLRETURN  iRc,
-                    SQLHSTMT   phstmt);
+                    SQLHSTMT   phstmt,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 
 void TraceSQLPrepare(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT phstmt,
                         SQLCHAR* pCmd,
-                        SQLINTEGER cbLen);
+                        SQLINTEGER cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLCancel(int iCallOrRet,
                     SQLRETURN  iRc,
-                    SQLHSTMT   phstmt);
+                    SQLHSTMT   phstmt,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLParamData(int iCallOrRet,
                     SQLRETURN  iRc,
                     SQLHSTMT   phstmt,
-                    SQLPOINTER *ppValue);
+                    SQLPOINTER *ppValue,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLPutData(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT   phstmt,
                         SQLPOINTER pData, 
-                        SQLLEN cbLen);
+                        SQLLEN cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBulkOperations(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT   phstmt,
-                            SQLSMALLINT hOperation);
+                            SQLSMALLINT hOperation,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void  TraceSQLNativeSql(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1289,24 +1358,32 @@ void  TraceSQLNativeSql(int iCallOrRet,
                         SQLINTEGER    cbSqlStrIn,
                         SQLCHAR*    szSqlStrOut,
                         SQLINTEGER  cbSqlStrOut,
-                        SQLINTEGER  *pcbSqlStrOut);
+                        SQLINTEGER  *pcbSqlStrOut,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetCursorName(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT phstmt,
                             SQLCHAR* pCursorName,
-                            SQLSMALLINT cbLen);
+                            SQLSMALLINT cbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetCursorName(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT phstmt,
                             SQLCHAR *pCursorName,
                             SQLSMALLINT cbLen,
-                            SQLSMALLINT *pcbLen);
+                            SQLSMALLINT *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLCloseCursor(int iCallOrRet,
                             SQLRETURN  iRc,
-                            SQLHSTMT phstmt);
+                            SQLHSTMT phstmt,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBindParameter(int iCallOrRet, 
                             SQLRETURN  iRc,
@@ -1319,7 +1396,9 @@ void TraceSQLBindParameter(int iCallOrRet,
                             SQLSMALLINT    hScale,
                             SQLPOINTER     pValue,
                             SQLLEN         cbLen,
-                            SQLLEN         *pcbLenInd);
+                            SQLLEN         *pcbLenInd,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 
 void TraceSQLSetParam(int iCallOrRet, 
@@ -1331,7 +1410,9 @@ void TraceSQLSetParam(int iCallOrRet,
                         SQLULEN iLengthPrecision,
                         SQLSMALLINT hParamScale, 
                         SQLPOINTER pParamVal,
-                        SQLLEN *piStrLen_or_Ind);
+                        SQLLEN *piStrLen_or_Ind,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBindParam(int iCallOrRet, 
                         SQLRETURN  iRc,
@@ -1342,18 +1423,24 @@ void TraceSQLBindParam(int iCallOrRet,
                         SQLULEN        iLengthPrecision,
                         SQLSMALLINT hParamScale, 
                         SQLPOINTER  pParamVal,
-                        SQLLEN        *piStrLen_or_Ind);
+                        SQLLEN        *piStrLen_or_Ind,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLNumParams(int iCallOrRet, 
                     SQLRETURN  iRc,
                     SQLHSTMT      phstmt,
-                    SQLSMALLINT   *pParamCount);
+                    SQLSMALLINT   *pParamCount,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLParamOptions(int iCallOrRet, 
                         SQLRETURN  iRc,
                         SQLHSTMT   phstmt,
                         SQLULEN  iCrow,
-                        SQLULEN  *piRow);
+                        SQLULEN  *piRow,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLDescribeParam(int iCallOrRet, 
                             SQLRETURN  iRc,
@@ -1362,12 +1449,16 @@ void TraceSQLDescribeParam(int iCallOrRet,
                             SQLSMALLINT     *pDataType,
                             SQLULEN         *pParamSize,
                             SQLSMALLINT     *pDecimalDigits,
-                            SQLSMALLINT     *pNullable);
+                            SQLSMALLINT     *pNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLNumResultCols(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT    phstmt,
-                            SQLSMALLINT *pColumnCount);
+                            SQLSMALLINT *pColumnCount,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLDescribeCol(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1379,7 +1470,9 @@ void TraceSQLDescribeCol(int iCallOrRet,
                         SQLSMALLINT *pDataType,  
                         SQLULEN *pColSize,
                         SQLSMALLINT *pDecimalDigits,  
-                        SQLSMALLINT *pNullable);
+                        SQLSMALLINT *pNullable,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColAttribute(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1389,7 +1482,9 @@ void TraceSQLColAttribute(int iCallOrRet,
                             SQLPOINTER    pcValue, 
                             SQLSMALLINT    cbLen,
                             SQLSMALLINT *pcbLen, 
-                            SQLLEN       *plValue);
+                            SQLLEN       *plValue,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColAttributes(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1399,7 +1494,9 @@ void TraceSQLColAttributes(int iCallOrRet,
                             SQLPOINTER    pcValue, 
                             SQLSMALLINT    cbLen,
                             SQLSMALLINT *pcbLen, 
-                            SQLLEN       *plValue);
+                            SQLLEN       *plValue,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBindCol(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1408,15 +1505,21 @@ void TraceSQLBindCol(int iCallOrRet,
                         SQLSMALLINT hType,
                         SQLPOINTER pValue, 
                         SQLLEN cbLen, 
-                        SQLLEN *pcbLenInd);
+                        SQLLEN *pcbLenInd,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLFetch(int iCallOrRet,
                     SQLRETURN  iRc,
-                    SQLHSTMT   phstmt);
+                    SQLHSTMT   phstmt,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLMoreResults(int iCallOrRet,
                         SQLRETURN  iRc,
-                        SQLHSTMT   phstmt);
+                        SQLHSTMT   phstmt,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLExtendedFetch(int  iCallOrRet,
                             SQLRETURN    iRc,
@@ -1424,7 +1527,9 @@ void TraceSQLExtendedFetch(int  iCallOrRet,
                             SQLUSMALLINT    hFetchOrientation,
                             SQLLEN          iFetchOffset,
                             SQLULEN         *piRowCount,
-                            SQLUSMALLINT    *phRowStatus);
+                            SQLUSMALLINT    *phRowStatus,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetData(int  iCallOrRet,
                     SQLRETURN    iRc,
@@ -1433,30 +1538,40 @@ void TraceSQLGetData(int  iCallOrRet,
                     SQLSMALLINT hType,
                     SQLPOINTER pValue, 
                     SQLLEN cbLen,
-                    SQLLEN *pcbLenInd);
+                    SQLLEN *pcbLenInd,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLRowCount(int  iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT  phstmt,
-                        SQLLEN* pRowCount);
+                        SQLLEN* pRowCount,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetPos(int  iCallOrRet,
                     SQLRETURN  iRc,
                     SQLHSTMT  phstmt,
                     SQLSETPOSIROW  iRow,
                     SQLUSMALLINT   hOperation,
-                    SQLUSMALLINT   hLockType);
+                    SQLUSMALLINT   hLockType,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLFetchScroll(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT           hstmt,
                             SQLSMALLINT     FetchOrientation,
-                            SQLLEN          FetchOffset);
+                            SQLLEN          FetchOffset,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLCopyDesc(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHDESC phdescSrc,
-                        SQLHDESC phdescDest);
+                        SQLHDESC phdescDest,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDescField(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1465,7 +1580,9 @@ void TraceSQLGetDescField(int iCallOrRet,
                             SQLSMALLINT hFieldIdentifier,
                             SQLPOINTER pValue, 
                             SQLINTEGER cbLen,
-                            SQLINTEGER *pcbLen);
+                            SQLINTEGER *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDescRec(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1479,7 +1596,9 @@ void TraceSQLGetDescRec(int iCallOrRet,
                             SQLLEN     *plOctetLength, 
                             SQLSMALLINT *phPrecision,
                             SQLSMALLINT *phScale, 
-                            SQLSMALLINT *phNullable);
+                            SQLSMALLINT *phNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetDescField(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1487,7 +1606,9 @@ void TraceSQLSetDescField(int iCallOrRet,
                             SQLSMALLINT hRecNumber, 
                             SQLSMALLINT hFieldIdentifier,
                             SQLPOINTER pValue, 
-                            SQLINTEGER cbLen);
+                            SQLINTEGER cbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetDescRec(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1500,38 +1621,50 @@ void TraceSQLSetDescRec(int iCallOrRet,
                             SQLSMALLINT hScale,
                             SQLPOINTER    pData, 
                             SQLLEN *    plStrLen,
-                            SQLLEN *    plIndicator);
+                            SQLLEN *    plIndicator,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetConnectOption(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHDBC    phdbc,
                                 SQLUSMALLINT hOption, 
-                                SQLULEN pValue);
+                                SQLULEN pValue,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetConnectOption(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHDBC    phdbc,
                                 SQLUSMALLINT hOption, 
-                                SQLPOINTER pValue);
+                                SQLPOINTER pValue,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetStmtOption(int   iCallOrRet,
                             SQLRETURN   iRc,
                             SQLHSTMT phstmt,
                             SQLUSMALLINT hOption, 
-                            SQLULEN pValue);
+                            SQLULEN pValue,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetStmtOption(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHSTMT phstmt,
                                 SQLUSMALLINT hOption, 
-                                SQLPOINTER pValue);
+                                SQLPOINTER pValue,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetScrollOptions(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHSTMT phstmt,
                                 SQLUSMALLINT  hConcurrency,
                                 SQLLEN        iKeysetSize,
-                                SQLUSMALLINT  hRowsetSize);
+                                SQLUSMALLINT  hRowsetSize,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetConnectAttr(int   iCallOrRet,
                             SQLRETURN   iRc,
@@ -1539,7 +1672,9 @@ void TraceSQLGetConnectAttr(int   iCallOrRet,
                             SQLINTEGER    iAttribute, 
                             SQLPOINTER    pValue,
                             SQLINTEGER    cbLen, 
-                            SQLINTEGER  *pcbLen);
+                            SQLINTEGER  *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetStmtAttr(int   iCallOrRet,
                         SQLRETURN   iRc,
@@ -1547,28 +1682,36 @@ void TraceSQLGetStmtAttr(int   iCallOrRet,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pValue,
                         SQLINTEGER    cbLen, 
-                        SQLINTEGER  *pcbLen);
+                        SQLINTEGER  *pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetConnectAttr(int   iCallOrRet,
                             SQLRETURN   iRc,
                             SQLHDBC    phdbc,
                             SQLINTEGER    iAttribute, 
                             SQLPOINTER    pValue,
-                            SQLINTEGER    cbLen);
+                            SQLINTEGER    cbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetStmtAttr(int   iCallOrRet,
                         SQLRETURN   iRc,
                         SQLHSTMT phstmt,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pValue,
-                        SQLINTEGER    cbLen);
+                        SQLINTEGER    cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetEnvAttr(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHENV phenv,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pValue,
-                        SQLINTEGER    cbLen);
+                        SQLINTEGER    cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetEnvAttr(int   iCallOrRet,
                         SQLRETURN   iRc,
@@ -1576,7 +1719,9 @@ void TraceSQLGetEnvAttr(int   iCallOrRet,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pValue,
                         SQLINTEGER    cbLen, 
-                        SQLINTEGER    *pcbLen);
+                        SQLINTEGER    *pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLTables(int iCallOrRet,
                     SQLRETURN  iRc,
@@ -1588,7 +1733,9 @@ void TraceSQLTables(int iCallOrRet,
                     SQLCHAR *pTableName, 
                     SQLSMALLINT cbTableName,
                     SQLCHAR *pTableType, 
-                    SQLSMALLINT cbTableType);
+                    SQLSMALLINT cbTableType,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColumns(int iCallOrRet,
                     SQLRETURN  iRc,
@@ -1600,7 +1747,9 @@ void TraceSQLColumns(int iCallOrRet,
                     SQLCHAR *pTableName, 
                     SQLSMALLINT cbTableName,
                     SQLCHAR *pColumnName, 
-                    SQLSMALLINT cbColumnName);
+                    SQLSMALLINT cbColumnName,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLStatistics(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1612,7 +1761,9 @@ void TraceSQLStatistics(int iCallOrRet,
                         SQLCHAR *pTableName, 
                         SQLSMALLINT cbTableName,
                         SQLUSMALLINT hUnique, 
-                        SQLUSMALLINT hReserved);
+                        SQLUSMALLINT hReserved,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSpecialColumns(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1625,7 +1776,9 @@ void TraceSQLSpecialColumns(int iCallOrRet,
                             SQLCHAR *pTableName, 
                             SQLSMALLINT cbTableName, 
                             SQLUSMALLINT hScope, 
-                            SQLUSMALLINT hNullable);
+                            SQLUSMALLINT hNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLProcedureColumns(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -1637,7 +1790,9 @@ void TraceSQLProcedureColumns(int iCallOrRet,
                                 SQLCHAR          *pProcName,
                                 SQLSMALLINT      cbProcName,
                                 SQLCHAR          *pColumnName,
-                                SQLSMALLINT      cbColumnName);
+                                SQLSMALLINT      cbColumnName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLProcedures(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1647,7 +1802,9 @@ void TraceSQLProcedures(int iCallOrRet,
                         SQLCHAR        *pSchemaName,
                         SQLSMALLINT    cbSchemaName,
                         SQLCHAR        *pProcName,
-                        SQLSMALLINT    cbProcName);
+                        SQLSMALLINT    cbProcName,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLForeignKeys(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1663,7 +1820,9 @@ void TraceSQLForeignKeys(int iCallOrRet,
                             SQLCHAR           *pFkSchemaName,
                             SQLSMALLINT        cbFkSchemaName,
                             SQLCHAR           *pFkTableName,
-                            SQLSMALLINT        cbFkTableName);
+                            SQLSMALLINT        cbFkTableName,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLPrimaryKeys(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1673,12 +1832,16 @@ void TraceSQLPrimaryKeys(int iCallOrRet,
                             SQLCHAR      *pSchemaName,
                             SQLSMALLINT   cbSchemaName,
                             SQLCHAR      *pTableName,
-                            SQLSMALLINT   cbTableName);
+                            SQLSMALLINT   cbTableName,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetTypeInfo(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT   phstmt,
-                            SQLSMALLINT hType);
+                            SQLSMALLINT hType,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColumnPrivileges(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -1690,7 +1853,9 @@ void TraceSQLColumnPrivileges(int iCallOrRet,
                                 SQLCHAR          *pTableName,
                                 SQLSMALLINT      cbTableName,
                                 SQLCHAR          *pColumnName,
-                                SQLSMALLINT      cbColumnName);
+                                SQLSMALLINT      cbColumnName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLTablePrivileges(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -1700,7 +1865,9 @@ void TraceSQLTablePrivileges(int iCallOrRet,
                                 SQLCHAR         *pSchemaName,
                                 SQLSMALLINT     cbSchemaName,
                                 SQLCHAR         *pTableName,
-                                SQLSMALLINT      cbTableName);
+                                SQLSMALLINT      cbTableName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLConnectW(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1710,7 +1877,9 @@ void TraceSQLConnectW(int iCallOrRet,
                         SQLWCHAR*            wszUID,
                         SQLSMALLINT         cchUID,
                         SQLWCHAR*            wszAuthStr,
-                        SQLSMALLINT         cchAuthStr);
+                        SQLSMALLINT         cchAuthStr,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLDriverConnectW(int              iCallOrRet,
                             SQLRETURN      iRc,
@@ -1721,7 +1890,9 @@ void TraceSQLDriverConnectW(int              iCallOrRet,
                             SQLWCHAR*            wszConnStrOut,
                             SQLSMALLINT         cchConnStrOut,
                             SQLSMALLINT*        pcchConnStrOut,
-                            SQLUSMALLINT        hDriverCompletion);
+                            SQLUSMALLINT        hDriverCompletion,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLBrowseConnectW(int             iCallOrRet,
                             SQLRETURN     iRc,
@@ -1730,7 +1901,9 @@ void TraceSQLBrowseConnectW(int             iCallOrRet,
                             SQLSMALLINT  cchConnStrIn,
                             SQLWCHAR*     wszConnStrOut,
                             SQLSMALLINT  cchConnStrOut,
-                            SQLSMALLINT* pcchConnStrOut);
+                            SQLSMALLINT* pcchConnStrOut,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetInfoW(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1738,7 +1911,9 @@ void TraceSQLGetInfoW(int iCallOrRet,
                         SQLUSMALLINT    hInfoType,
                         SQLPOINTER        pwInfoValue,
                         SQLSMALLINT     cbLen,
-                        SQLSMALLINT*    pcbLen);
+                        SQLSMALLINT*    pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLErrorW(int iCallOrRet,
                     SQLRETURN  iRc,
@@ -1749,7 +1924,9 @@ void TraceSQLErrorW(int iCallOrRet,
                     SQLINTEGER* piNativeError,
                     SQLWCHAR*    pwMessageText,
                     SQLSMALLINT  cchLen,
-                    SQLSMALLINT* pcchLen);
+                    SQLSMALLINT* pcchLen,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDiagRecW(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1760,7 +1937,9 @@ void TraceSQLGetDiagRecW(int iCallOrRet,
                         SQLINTEGER     *piNativeError,
                         SQLWCHAR       *pwMessageText,
                         SQLSMALLINT    cchLen,
-                        SQLSMALLINT    *pcchLen);
+                        SQLSMALLINT    *pcchLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDiagFieldW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1770,13 +1949,17 @@ void TraceSQLGetDiagFieldW(int iCallOrRet,
                             SQLSMALLINT hDiagIdentifier,
                             SQLPOINTER  pwDiagInfo, 
                             SQLSMALLINT cbLen,
-                            SQLSMALLINT *pcbLen);
+                            SQLSMALLINT *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLExecDirectW(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT phstmt,
                         SQLWCHAR* pwCmd,
-                        SQLINTEGER  cchLen);
+                        SQLINTEGER  cchLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void  TraceSQLNativeSqlW(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1785,7 +1968,9 @@ void  TraceSQLNativeSqlW(int iCallOrRet,
                         SQLINTEGER   cchSqlStrIn,
                         SQLWCHAR*    wszSqlStrOut,
                         SQLINTEGER   cchSqlStrOut,
-                        SQLINTEGER*  pcchSqlStrOut);
+                        SQLINTEGER*  pcchSqlStrOut,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetConnectAttrW(int   iCallOrRet,
                             SQLRETURN   iRc,
@@ -1793,13 +1978,17 @@ void TraceSQLGetConnectAttrW(int   iCallOrRet,
                             SQLINTEGER    iAttribute, 
                             SQLPOINTER    pwValue,
                             SQLINTEGER    cbLen, 
-                            SQLINTEGER  *pcbLen);
+                            SQLINTEGER  *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetConnectOptionW(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHDBC    phdbc,
                                 SQLUSMALLINT hOption, 
-                                SQLPOINTER pwValue);
+                                SQLPOINTER pwValue,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetStmtAttrW(int   iCallOrRet,
                         SQLRETURN   iRc,
@@ -1807,46 +1996,60 @@ void TraceSQLGetStmtAttrW(int   iCallOrRet,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pwValue,
                         SQLINTEGER    cbLen, 
-                        SQLINTEGER  *pcbLen);
+                        SQLINTEGER  *pcbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetConnectAttrW(int   iCallOrRet,
                             SQLRETURN   iRc,
                             SQLHDBC    phdbc,
                             SQLINTEGER    iAttribute, 
                             SQLPOINTER    pwValue,
-                            SQLINTEGER    cbLen);
+                            SQLINTEGER    cbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetConnectOptionW(int   iCallOrRet,
                                 SQLRETURN   iRc,
                                 SQLHDBC    phdbc,
                                 SQLUSMALLINT hOption, 
-                                SQLULEN pwValue);
+                                SQLULEN pwValue,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetStmtAttrW(int   iCallOrRet,
                         SQLRETURN   iRc,
                         SQLHSTMT phstmt,
                         SQLINTEGER    iAttribute, 
                         SQLPOINTER    pwValue,
-                        SQLINTEGER    cbLen);
+                        SQLINTEGER    cbLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetCursorNameW(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT phstmt,
                             SQLWCHAR*        pwCursorName,
                             SQLSMALLINT     cchLen,
-                            SQLSMALLINT*    pcchLen);
+                            SQLSMALLINT*    pcchLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLPrepareW(int iCallOrRet,
                         SQLRETURN  iRc,
                         SQLHSTMT phstmt,
                         SQLWCHAR* pwCmd,
-                        SQLINTEGER cchLen);
+                        SQLINTEGER cchLen,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetCursorNameW(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT phstmt,
                             SQLWCHAR*    pwCursorName,
-                            SQLSMALLINT cchLen);
+                            SQLSMALLINT cchLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColAttributesW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1856,7 +2059,9 @@ void TraceSQLColAttributesW(int iCallOrRet,
                             SQLPOINTER   pwValue, 
                             SQLSMALLINT  cbLen,
                             SQLSMALLINT *pcbLen, 
-                            SQLLEN        *plValue);
+                            SQLLEN        *plValue,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColAttributeW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1866,7 +2071,9 @@ void TraceSQLColAttributeW(int iCallOrRet,
                             SQLPOINTER    pwValue, 
                             SQLSMALLINT    cbLen,
                             SQLSMALLINT *pcbLen, 
-                            SQLLEN       *plValue);
+                            SQLLEN       *plValue,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLDescribeColW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1878,7 +2085,9 @@ void TraceSQLDescribeColW(int iCallOrRet,
                             SQLSMALLINT*    pDataType,
                             SQLULEN*        pColSize,
                             SQLSMALLINT*    pDecimalDigits,
-                            SQLSMALLINT*    pNullable);
+                            SQLSMALLINT*    pNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDescFieldW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1887,7 +2096,9 @@ void TraceSQLGetDescFieldW(int iCallOrRet,
                             SQLSMALLINT hFieldIdentifier,
                             SQLPOINTER pwValue, 
                             SQLINTEGER cbLen,
-                            SQLINTEGER *pcbLen);
+                            SQLINTEGER *pcbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLGetDescRecW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1901,7 +2112,9 @@ void TraceSQLGetDescRecW(int iCallOrRet,
                             SQLLEN     *plOctetLength, 
                             SQLSMALLINT *phPrecision,
                             SQLSMALLINT *phScale, 
-                            SQLSMALLINT *phNullable);
+                            SQLSMALLINT *phNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSetDescFieldW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1909,7 +2122,9 @@ void TraceSQLSetDescFieldW(int iCallOrRet,
                             SQLSMALLINT hRecNumber, 
                             SQLSMALLINT hFieldIdentifier,
                             SQLPOINTER pwValue, 
-                            SQLINTEGER cbLen);
+                            SQLINTEGER cbLen,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColumnPrivilegesW(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -1921,7 +2136,9 @@ void TraceSQLColumnPrivilegesW(int iCallOrRet,
                                 SQLWCHAR*    pwTableName,
                                 SQLSMALLINT  cchTableName,
                                 SQLWCHAR*    pwColumnName,
-                                SQLSMALLINT  cchColumnName);
+                                SQLSMALLINT  cchColumnName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLColumnsW(int iCallOrRet,
                         SQLRETURN  iRc,
@@ -1933,7 +2150,9 @@ void TraceSQLColumnsW(int iCallOrRet,
                         SQLWCHAR*    pwTableName,
                         SQLSMALLINT  cchTableName,
                         SQLWCHAR*    pwColumnName,
-                        SQLSMALLINT  cchColumnName);
+                        SQLSMALLINT  cchColumnName,
+                        char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                        int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLForeignKeysW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1949,13 +2168,17 @@ void TraceSQLForeignKeysW(int iCallOrRet,
                             SQLWCHAR*    pwFkSchemaName,
                             SQLSMALLINT  cchFkSchemaName,
                             SQLWCHAR*    pwFkTableName,
-                            SQLSMALLINT  cchFkTableName);
+                            SQLSMALLINT  cchFkTableName,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 
 void TraceSQLGetTypeInfoW(int iCallOrRet,
                             SQLRETURN  iRc,
                             SQLHSTMT   phstmt,
-                            SQLSMALLINT hType);
+                            SQLSMALLINT hType,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLPrimaryKeysW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1965,7 +2188,9 @@ void TraceSQLPrimaryKeysW(int iCallOrRet,
                             SQLWCHAR*    pwSchemaName,
                             SQLSMALLINT  cchSchemaName,
                             SQLWCHAR*    pwTableName,
-                            SQLSMALLINT  cchTableName);
+                            SQLSMALLINT  cchTableName,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLProcedureColumnsW(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -1977,7 +2202,9 @@ void TraceSQLProcedureColumnsW(int iCallOrRet,
                                 SQLWCHAR*    pwProcName,
                                 SQLSMALLINT  cchProcName,
                                 SQLWCHAR*    pwColumnName,
-                                SQLSMALLINT  cchColumnName);
+                                SQLSMALLINT  cchColumnName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLProceduresW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -1987,7 +2214,9 @@ void TraceSQLProceduresW(int iCallOrRet,
                             SQLWCHAR*    pwSchemaName,
                             SQLSMALLINT  cchSchemaName,
                             SQLWCHAR*    pwProcName,
-                            SQLSMALLINT  cchProcName);
+                            SQLSMALLINT  cchProcName,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLSpecialColumnsW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -2000,7 +2229,9 @@ void TraceSQLSpecialColumnsW(int iCallOrRet,
                             SQLWCHAR*      pwTableName,
                             SQLSMALLINT    cchTableName,
                             SQLUSMALLINT   hScope,
-                            SQLUSMALLINT   hNullable);
+                            SQLUSMALLINT   hNullable,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLStatisticsW(int iCallOrRet,
                             SQLRETURN  iRc,
@@ -2012,7 +2243,9 @@ void TraceSQLStatisticsW(int iCallOrRet,
                             SQLWCHAR*    pwTableName,
                             SQLSMALLINT  cchTableName,
                             SQLUSMALLINT hUnique,
-                            SQLUSMALLINT hReserved);
+                            SQLUSMALLINT hReserved,
+                            char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                            int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLTablePrivilegesW(int iCallOrRet,
                                 SQLRETURN  iRc,
@@ -2022,7 +2255,9 @@ void TraceSQLTablePrivilegesW(int iCallOrRet,
                                 SQLWCHAR*    pwSchemaName,
                                 SQLSMALLINT  cchSchemaName,
                                 SQLWCHAR*    pwTableName,
-                                SQLSMALLINT  cchTableName);
+                                SQLSMALLINT  cchTableName,
+                                char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                                int iCallerLine = RS_TRACE_CALLER_LINE);
 
 void TraceSQLTablesW(int iCallOrRet,
                     SQLRETURN  iRc,
@@ -2034,4 +2269,6 @@ void TraceSQLTablesW(int iCallOrRet,
                     SQLWCHAR*      pwTableName,
                     SQLSMALLINT    cchTableName,
                     SQLWCHAR*      pwTableType,
-                    SQLSMALLINT    cchTableType);
+                    SQLSMALLINT    cchTableType,
+                    char const *szCallerFile = RS_TRACE_CALLER_FILE,
+                    int iCallerLine = RS_TRACE_CALLER_LINE);

@@ -32,6 +32,7 @@
 #include <string_view>
 #include <optional>
 #include <vector>
+#include <cstdint>
 
 #include "libpq-fe.h"
 /* Driver-private SSL mismatch policy, not a public libpq option. */
@@ -70,6 +71,7 @@
 #endif
 #define MAX_TEMP_BUF_LEN        256
 #define MAX_NUMBER_BUF_LEN        64
+#define MAX_LOG_PATH_LEN          (MAX_IDEN_LEN * 10)
 #define MAX_REQUIRED_CONNECT_KEYWORDS 5
 #define MAX_OPTIONAL_CONNECT_KEYWORDS 2
 #define MAX_NAMEOID_SIZE NAMEDATALEN
@@ -347,6 +349,15 @@ public:
 };
 
 /*
+ * The log change a connect made, returned by initTraceFromConnectionString.
+ * The connect hands it to endLogChange when it ends.
+ */
+struct RS_LOG_CHANGE {
+    uint64_t id;          // Identifies the connect; 0 means it changed nothing.
+    RS_LOG_VARS settings; // The settings in use after the connect applied its own.
+};
+
+/*
  * Connection info.
  */
 class RS_CONN_INFO
@@ -389,6 +400,9 @@ public:
     int iStatus; // Open, Close.
     int iBrowseIteration;
     int iInternal; // 0 means external, 1 means calls internally
+    // The log settings this connect applied. finishLogChange ends the change
+    // when the connect returns.
+    RS_LOG_CHANGE logChange = {};
 
     // List of statements
     RS_STMT_INFO *phstmtHead;
@@ -439,6 +453,7 @@ public:
    static void readLongValFromDsn(char *szDSN, char *pKey, long *plVal);
    static void readLongLongValFromDsn(char *szDSN, char *pKey, long long *pllVal);
    static void readBoolValFromDsn(char *szDSN, char *pKey, bool *pbVal);
+   static bool readLogValFromDsn(char *szDSN, char const *pKey, char *pVal, int iValLen, bool *pTooLong);
    static bool convertToBoolVal(const char *pVal);
 
    static SQLRETURN doConnection(RS_CONN_INFO *pConn);
@@ -1568,7 +1583,7 @@ public:
 
     int     iTraceLevel; // Trace level
     int iLogLevel = -1; // Log level. -1 to mark as Not Set! Good for overriding DSN and/or registry
-    char szLogPath[MAX_IDEN_LEN * 10] = {0};
+    char szLogPath[MAX_LOG_PATH_LEN] = {0};
 
 /* Enables or disables the client side cursor. To enable the client side cursor, you must
    set both cscenable and PreloadReader to true. Default is false. 

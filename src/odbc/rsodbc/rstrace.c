@@ -2802,11 +2802,13 @@ void RsTrace::TraceSQLAllocHandle(int iCallOrRet,
                 traceAPICall("SQLAllocHandle() return %s", getRcString(iRc));
                 traceHandle("*ppOutputHandle",(ppOutputHandle) ? *ppOutputHandle : NULL);
 
+                // pInputHandle is the new handle's parent: the environment for
+                // a connection, the connection for a statement or descriptor.
                 if(!SQL_SUCCEEDED(iRc))
-                    traceErrorList((hHandleType == SQL_HANDLE_ENV) ? pInputHandle : NULL,
-                                    (hHandleType == SQL_HANDLE_DBC) ? pInputHandle : NULL,
-                                    (hHandleType == SQL_HANDLE_STMT) ? pInputHandle : NULL,
-                                    (hHandleType == SQL_HANDLE_DESC) ? pInputHandle : NULL);
+                    traceErrorList((hHandleType == SQL_HANDLE_DBC) ? pInputHandle : NULL,
+                                    (hHandleType == SQL_HANDLE_STMT || hHandleType == SQL_HANDLE_DESC) ? pInputHandle : NULL,
+                                    NULL,
+                                    NULL);
 
                 break;
             }
@@ -7164,93 +7166,103 @@ void RsTrace::tracePasswordConnectStringW(const char *var,SQLWCHAR *wszConnStr, 
 }
 
 
-void TraceSQLAllocEnv(int iCallOrRet, SQLRETURN iRc, SQLHENV *pphenv) {
+void TraceSQLAllocEnv(int iCallOrRet, SQLRETURN iRc, SQLHENV *pphenv,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLAllocEnv(iCallOrRet, iRc, pphenv);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLAllocConnect(int iCallOrRet, SQLRETURN iRc, HENV phenv,
-                          HDBC *pphdbc) {
+                          HDBC *pphdbc,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLAllocConnect(iCallOrRet, iRc, phenv, pphdbc);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLAllocStmt(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
-                       SQLHSTMT *pphstmt) {
+                       SQLHSTMT *pphstmt,
+                       char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLAllocStmt(iCallOrRet, iRc, phdbc, pphstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLFreeEnv(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv) {
+void TraceSQLFreeEnv(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFreeEnv(iCallOrRet, iRc, phenv);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLFreeConnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc) {
+void TraceSQLFreeConnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFreeConnect(iCallOrRet, iRc, phdbc);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLFreeStmt(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                      SQLUSMALLINT uhOption) {
+                      SQLUSMALLINT uhOption,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFreeStmt(iCallOrRet, iRc, phstmt, uhOption);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLAllocHandle(int iCallOrRet, SQLRETURN iRc, SQLSMALLINT hHandleType,
-                         SQLHANDLE pInputHandle, SQLHANDLE *ppOutputHandle) {
+                         SQLHANDLE pInputHandle, SQLHANDLE *ppOutputHandle,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLAllocHandle(iCallOrRet, iRc, hHandleType, pInputHandle,
                                 ppOutputHandle);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLFreeHandle(int iCallOrRet, SQLRETURN iRc, SQLSMALLINT hHandleType,
-                        SQLHANDLE pHandle) {
+                        SQLHANDLE pHandle,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFreeHandle(iCallOrRet, iRc, hHandleType, pHandle);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLConnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                      SQLCHAR *szDSN, SQLSMALLINT cchDSN, SQLCHAR *szUID,
                      SQLSMALLINT cchUID, SQLCHAR *szAuthStr,
-                     SQLSMALLINT cchAuthStr) {
+                     SQLSMALLINT cchAuthStr,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLConnect(iCallOrRet, iRc, phdbc, szDSN, cchDSN, szUID,
                                 cchUID, szAuthStr, cchAuthStr);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLDisconnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc) {
+void TraceSQLDisconnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDisconnect(iCallOrRet, iRc, phdbc);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7258,38 +7270,41 @@ void TraceSQLDriverConnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                            SQLHWND hwnd, SQLCHAR *szConnStrIn,
                            SQLSMALLINT cbConnStrIn, SQLCHAR *szConnStrOut,
                            SQLSMALLINT cbConnStrOut, SQLSMALLINT *pcbConnStrOut,
-                           SQLUSMALLINT hDriverCompletion) {
+                           SQLUSMALLINT hDriverCompletion,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDriverConnect(iCallOrRet, iRc, phdbc, hwnd, szConnStrIn,
                                       cbConnStrIn, szConnStrOut, cbConnStrOut,
                                       pcbConnStrOut, hDriverCompletion);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLBrowseConnect(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                            SQLCHAR *szConnStrIn, SQLSMALLINT cbConnStrIn,
                            SQLCHAR *szConnStrOut, SQLSMALLINT cbConnStrOut,
-                           SQLSMALLINT *pcbConnStrOut) {
+                           SQLSMALLINT *pcbConnStrOut,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBrowseConnect(iCallOrRet, iRc, phdbc, szConnStrIn,
                                       cbConnStrIn, szConnStrOut, cbConnStrOut,
                                       pcbConnStrOut);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLError(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv, SQLHDBC phdbc,
                    SQLHSTMT phstmt, SQLCHAR *pSqlstate,
                    SQLINTEGER *pNativeError, SQLCHAR *pMessageText,
-                   SQLSMALLINT cbLen, SQLSMALLINT *pcbLen) {
+                   SQLSMALLINT cbLen, SQLSMALLINT *pcbLen,
+                   char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLError(iCallOrRet, iRc, phenv, phdbc, phstmt, pSqlstate,
                               pNativeError, pMessageText, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7297,13 +7312,14 @@ void TraceSQLGetDiagRec(int iCallOrRet, SQLRETURN iRc, SQLSMALLINT hHandleType,
                         SQLHANDLE pHandle, SQLSMALLINT hRecNumber,
                         SQLCHAR *pSqlstate, SQLINTEGER *piNativeError,
                         SQLCHAR *pMessageText, SQLSMALLINT cbLen,
-                        SQLSMALLINT *pcbLen) {
+                        SQLSMALLINT *pcbLen,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDiagRec(iCallOrRet, iRc, hHandleType, pHandle,
                                    hRecNumber, pSqlstate, piNativeError,
                                    pMessageText, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7311,158 +7327,174 @@ void TraceSQLGetDiagField(int iCallOrRet, SQLRETURN iRc,
                           SQLSMALLINT hHandleType, SQLHANDLE pHandle,
                           SQLSMALLINT hRecNumber, SQLSMALLINT hDiagIdentifier,
                           SQLPOINTER pDiagInfo, SQLSMALLINT cbLen,
-                          SQLSMALLINT *pcbLen) {
+                          SQLSMALLINT *pcbLen,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDiagField(iCallOrRet, iRc, hHandleType, pHandle,
                                      hRecNumber, hDiagIdentifier, pDiagInfo,
                                      cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLTransact(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv,
-                      SQLHDBC phdbc, SQLUSMALLINT hCompletionType) {
+                      SQLHDBC phdbc, SQLUSMALLINT hCompletionType,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLTransact(iCallOrRet, iRc, phenv, phdbc,
                                  hCompletionType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLEndTran(int iCallOrRet, SQLRETURN iRc, SQLSMALLINT hHandleType,
-                     SQLHANDLE pHandle, SQLSMALLINT hCompletionType) {
+                     SQLHANDLE pHandle, SQLSMALLINT hCompletionType,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLEndTran(iCallOrRet, iRc, hHandleType, pHandle,
                                 hCompletionType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetInfo(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                      SQLUSMALLINT hInfoType, SQLPOINTER pInfoValue,
-                     SQLSMALLINT cbLen, SQLSMALLINT *pcbLen) {
+                     SQLSMALLINT cbLen, SQLSMALLINT *pcbLen,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetInfo(iCallOrRet, iRc, phdbc, hInfoType, pInfoValue,
                                 cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetFunctions(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                           SQLUSMALLINT uhFunctionId,
-                          SQLUSMALLINT *puhSupported) {
+                          SQLUSMALLINT *puhSupported,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetFunctions(iCallOrRet, iRc, phdbc, uhFunctionId,
                                      puhSupported);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLExecDirect(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                        SQLCHAR *pCmd, SQLINTEGER cbLen) {
+                        SQLCHAR *pCmd, SQLINTEGER cbLen,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLExecDirect(iCallOrRet, iRc, phstmt, pCmd, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLExecute(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt) {
+void TraceSQLExecute(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLExecute(iCallOrRet, iRc, phstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLPrepare(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                     SQLCHAR *pCmd, SQLINTEGER cbLen) {
+                     SQLCHAR *pCmd, SQLINTEGER cbLen,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLPrepare(iCallOrRet, iRc, phstmt, pCmd, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLCancel(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt) {
+void TraceSQLCancel(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
+                    char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLCancel(iCallOrRet, iRc, phstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLParamData(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                       SQLPOINTER *ppValue) {
+                       SQLPOINTER *ppValue,
+                       char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLParamData(iCallOrRet, iRc, phstmt, ppValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLPutData(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                     SQLPOINTER pData, SQLLEN cbLen) {
+                     SQLPOINTER pData, SQLLEN cbLen,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLPutData(iCallOrRet, iRc, phstmt, pData, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLBulkOperations(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                            SQLSMALLINT hOperation) {
+                            SQLSMALLINT hOperation,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBulkOperations(iCallOrRet, iRc, phstmt, hOperation);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLNativeSql(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                        SQLCHAR *szSqlStrIn, SQLINTEGER cbSqlStrIn,
                        SQLCHAR *szSqlStrOut, SQLINTEGER cbSqlStrOut,
-                       SQLINTEGER *pcbSqlStrOut) {
+                       SQLINTEGER *pcbSqlStrOut,
+                       char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLNativeSql(iCallOrRet, iRc, phdbc, szSqlStrIn,
                                   cbSqlStrIn, szSqlStrOut, cbSqlStrOut,
                                   pcbSqlStrOut);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetCursorName(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                           SQLCHAR *pCursorName, SQLSMALLINT cbLen) {
+                           SQLCHAR *pCursorName, SQLSMALLINT cbLen,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetCursorName(iCallOrRet, iRc, phstmt, pCursorName,
                                       cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetCursorName(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLCHAR *pCursorName, SQLSMALLINT cbLen,
-                           SQLSMALLINT *pcbLen) {
+                           SQLSMALLINT *pcbLen,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetCursorName(iCallOrRet, iRc, phstmt, pCursorName,
                                       cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLCloseCursor(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt) {
+void TraceSQLCloseCursor(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLCloseCursor(iCallOrRet, iRc, phstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7470,13 +7502,14 @@ void TraceSQLBindParameter(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLUSMALLINT hParam, SQLSMALLINT hInOutType,
                            SQLSMALLINT hType, SQLSMALLINT hSQLType,
                            SQLULEN iColSize, SQLSMALLINT hScale,
-                           SQLPOINTER pValue, SQLLEN cbLen, SQLLEN *pcbLenInd) {
+                           SQLPOINTER pValue, SQLLEN cbLen, SQLLEN *pcbLenInd,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBindParameter(iCallOrRet, iRc, phstmt, hParam,
                                       hInOutType, hType, hSQLType, iColSize,
                                       hScale, pValue, cbLen, pcbLenInd);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7484,13 +7517,14 @@ void TraceSQLSetParam(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                       SQLUSMALLINT hParam, SQLSMALLINT hValType,
                       SQLSMALLINT hParamType, SQLULEN iLengthPrecision,
                       SQLSMALLINT hParamScale, SQLPOINTER pParamVal,
-                      SQLLEN *piStrLen_or_Ind) {
+                      SQLLEN *piStrLen_or_Ind,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetParam(iCallOrRet, iRc, phstmt, hParam, hValType,
                                  hParamType, iLengthPrecision, hParamScale,
                                  pParamVal, piStrLen_or_Ind);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7498,54 +7532,59 @@ void TraceSQLBindParam(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                        SQLUSMALLINT hParam, SQLSMALLINT hValType,
                        SQLSMALLINT hParamType, SQLULEN iLengthPrecision,
                        SQLSMALLINT hParamScale, SQLPOINTER pParamVal,
-                       SQLLEN *piStrLen_or_Ind) {
+                       SQLLEN *piStrLen_or_Ind,
+                       char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBindParam(iCallOrRet, iRc, phstmt, hParam, hValType,
                                   hParamType, iLengthPrecision, hParamScale,
                                   pParamVal, piStrLen_or_Ind);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLNumParams(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                       SQLSMALLINT *pParamCount) {
+                       SQLSMALLINT *pParamCount,
+                       char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLNumParams(iCallOrRet, iRc, phstmt, pParamCount);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLParamOptions(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                          SQLULEN iCrow, SQLULEN *piRow) {
+                          SQLULEN iCrow, SQLULEN *piRow,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLParamOptions(iCallOrRet, iRc, phstmt, iCrow, piRow);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLDescribeParam(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLUSMALLINT hParam, SQLSMALLINT *pDataType,
                            SQLULEN *pParamSize, SQLSMALLINT *pDecimalDigits,
-                           SQLSMALLINT *pNullable) {
+                           SQLSMALLINT *pNullable,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDescribeParam(iCallOrRet, iRc, phstmt, hParam,
                                       pDataType, pParamSize, pDecimalDigits,
                                       pNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
     
 
 void TraceSQLNumResultCols(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                           SQLSMALLINT *pColumnCount) {
+                           SQLSMALLINT *pColumnCount,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLNumResultCols(iCallOrRet, iRc, phstmt, pColumnCount);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7553,140 +7592,153 @@ void TraceSQLDescribeCol(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLUSMALLINT hCol, SQLCHAR *pColName,
                          SQLSMALLINT cbLen, SQLSMALLINT *pcbLen,
                          SQLSMALLINT *pDataType, SQLULEN *pColSize,
-                         SQLSMALLINT *pDecimalDigits, SQLSMALLINT *pNullable) {
+                         SQLSMALLINT *pDecimalDigits, SQLSMALLINT *pNullable,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDescribeCol(iCallOrRet, iRc, phstmt, hCol, pColName,
                                     cbLen, pcbLen, pDataType, pColSize,
                                     pDecimalDigits, pNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLColAttribute(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLUSMALLINT hCol, SQLUSMALLINT hFieldIdentifier,
                           SQLPOINTER pcValue, SQLSMALLINT cbLen,
-                          SQLSMALLINT *pcbLen, SQLLEN *plValue) {
+                          SQLSMALLINT *pcbLen, SQLLEN *plValue,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColAttribute(iCallOrRet, iRc, phstmt, hCol,
                                      hFieldIdentifier, pcValue, cbLen, pcbLen,
                                      plValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLColAttributes(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLUSMALLINT hCol, SQLUSMALLINT hFieldIdentifier,
                            SQLPOINTER pcValue, SQLSMALLINT cbLen,
-                           SQLSMALLINT *pcbLen, SQLLEN *plValue) {
+                           SQLSMALLINT *pcbLen, SQLLEN *plValue,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColAttributes(iCallOrRet, iRc, phstmt, hCol,
                                       hFieldIdentifier, pcValue, cbLen, pcbLen,
                                       plValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLBindCol(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                      SQLUSMALLINT hCol, SQLSMALLINT hType, SQLPOINTER pValue,
-                     SQLLEN cbLen, SQLLEN *pcbLenInd) {
+                     SQLLEN cbLen, SQLLEN *pcbLenInd,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBindCol(iCallOrRet, iRc, phstmt, hCol, hType, pValue,
                                 cbLen, pcbLenInd);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLFetch(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt) {
+void TraceSQLFetch(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
+                   char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFetch(iCallOrRet, iRc, phstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
-void TraceSQLMoreResults(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt) {
+void TraceSQLMoreResults(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLMoreResults(iCallOrRet, iRc, phstmt);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLExtendedFetch(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLUSMALLINT hFetchOrientation, SQLLEN iFetchOffset,
-                           SQLULEN *piRowCount, SQLUSMALLINT *phRowStatus) {
+                           SQLULEN *piRowCount, SQLUSMALLINT *phRowStatus,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLExtendedFetch(iCallOrRet, iRc, phstmt,
                                       hFetchOrientation, iFetchOffset,
                                       piRowCount, phRowStatus);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetData(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                      SQLUSMALLINT hCol, SQLSMALLINT hType, SQLPOINTER pValue,
-                     SQLLEN cbLen, SQLLEN *pcbLenInd) {
+                     SQLLEN cbLen, SQLLEN *pcbLenInd,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetData(iCallOrRet, iRc, phstmt, hCol, hType, pValue,
                                 cbLen, pcbLenInd);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLRowCount(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                      SQLLEN *pRowCount) {
+                      SQLLEN *pRowCount,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLRowCount(iCallOrRet, iRc, phstmt, pRowCount);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetPos(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                     SQLSETPOSIROW iRow, SQLUSMALLINT hOperation,
-                    SQLUSMALLINT hLockType) {
+                    SQLUSMALLINT hLockType,
+                    char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetPos(iCallOrRet, iRc, phstmt, iRow, hOperation,
                                hLockType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLFetchScroll(int iCallOrRet, SQLRETURN iRc, SQLHSTMT hstmt,
-                         SQLSMALLINT FetchOrientation, SQLLEN FetchOffset) {
+                         SQLSMALLINT FetchOrientation, SQLLEN FetchOffset,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLFetchScroll(iCallOrRet, iRc, hstmt, FetchOrientation,
                                     FetchOffset);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLCopyDesc(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdescSrc,
-                      SQLHDESC phdescDest) {
+                      SQLHDESC phdescDest,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLCopyDesc(iCallOrRet, iRc, phdescSrc, phdescDest);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetDescField(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                           SQLSMALLINT hRecNumber, SQLSMALLINT hFieldIdentifier,
                           SQLPOINTER pValue, SQLINTEGER cbLen,
-                          SQLINTEGER *pcbLen) {
+                          SQLINTEGER *pcbLen,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDescField(iCallOrRet, iRc, phdesc, hRecNumber,
                                      hFieldIdentifier, pValue, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7695,24 +7747,26 @@ void TraceSQLGetDescRec(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                         SQLSMALLINT cbName, SQLSMALLINT *pcbName,
                         SQLSMALLINT *phType, SQLSMALLINT *phSubType,
                         SQLLEN *plOctetLength, SQLSMALLINT *phPrecision,
-                        SQLSMALLINT *phScale, SQLSMALLINT *phNullable) {
+                        SQLSMALLINT *phScale, SQLSMALLINT *phNullable,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDescRec(
         iCallOrRet, iRc, phdesc, hRecNumber, pName, cbName, pcbName, phType,
         phSubType, plOctetLength, phPrecision, phScale, phNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetDescField(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                           SQLSMALLINT hRecNumber, SQLSMALLINT hFieldIdentifier,
-                          SQLPOINTER pValue, SQLINTEGER cbLen) {
+                          SQLPOINTER pValue, SQLINTEGER cbLen,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetDescField(iCallOrRet, iRc, phdesc, hRecNumber,
                                      hFieldIdentifier, pValue, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7721,128 +7775,140 @@ void TraceSQLSetDescRec(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                         SQLSMALLINT hSubType, SQLLEN iOctetLength,
                         SQLSMALLINT hPrecision, SQLSMALLINT hScale,
                         SQLPOINTER pData, SQLLEN *plStrLen,
-                        SQLLEN *plIndicator) {
+                        SQLLEN *plIndicator,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetDescRec(iCallOrRet, iRc, phdesc, hRecNumber, hType,
                                    hSubType, iOctetLength, hPrecision, hScale,
                                    pData, plStrLen, plIndicator);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetConnectOption(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
-                              SQLUSMALLINT hOption, SQLULEN pValue) {
+                              SQLUSMALLINT hOption, SQLULEN pValue,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetConnectOption(iCallOrRet, iRc, phdbc, hOption,
                                          pValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetConnectOption(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
-                              SQLUSMALLINT hOption, SQLPOINTER pValue) {
+                              SQLUSMALLINT hOption, SQLPOINTER pValue,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetConnectOption(iCallOrRet, iRc, phdbc, hOption,
                                          pValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetStmtOption(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                           SQLUSMALLINT hOption, SQLULEN pValue) {
+                           SQLUSMALLINT hOption, SQLULEN pValue,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetStmtOption(iCallOrRet, iRc, phstmt, hOption, pValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetStmtOption(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                           SQLUSMALLINT hOption, SQLPOINTER pValue) {
+                           SQLUSMALLINT hOption, SQLPOINTER pValue,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetStmtOption(iCallOrRet, iRc, phstmt, hOption, pValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetScrollOptions(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                               SQLUSMALLINT hConcurrency, SQLLEN iKeysetSize,
-                              SQLUSMALLINT hRowsetSize) {
+                              SQLUSMALLINT hRowsetSize,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetScrollOptions(iCallOrRet, iRc, phstmt, hConcurrency,
                                          iKeysetSize, hRowsetSize);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetConnectAttr(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                             SQLINTEGER iAttribute, SQLPOINTER pValue,
-                            SQLINTEGER cbLen, SQLINTEGER *pcbLen) {
+                            SQLINTEGER cbLen, SQLINTEGER *pcbLen,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetConnectAttr(iCallOrRet, iRc, phdbc, iAttribute,
                                        pValue, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetStmtAttr(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLINTEGER iAttribute, SQLPOINTER pValue,
-                         SQLINTEGER cbLen, SQLINTEGER *pcbLen) {
+                         SQLINTEGER cbLen, SQLINTEGER *pcbLen,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetStmtAttr(iCallOrRet, iRc, phstmt, iAttribute, pValue,
                                     cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetConnectAttr(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                             SQLINTEGER iAttribute, SQLPOINTER pValue,
-                            SQLINTEGER cbLen) {
+                            SQLINTEGER cbLen,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetConnectAttr(iCallOrRet, iRc, phdbc, iAttribute,
                                        pValue, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetStmtAttr(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLINTEGER iAttribute, SQLPOINTER pValue,
-                         SQLINTEGER cbLen) {
+                         SQLINTEGER cbLen,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetStmtAttr(iCallOrRet, iRc, phstmt, iAttribute, pValue,
                                     cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetEnvAttr(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv,
                         SQLINTEGER iAttribute, SQLPOINTER pValue,
-                        SQLINTEGER cbLen) {
+                        SQLINTEGER cbLen,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetEnvAttr(iCallOrRet, iRc, phenv, iAttribute, pValue,
                                    cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetEnvAttr(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv,
                         SQLINTEGER iAttribute, SQLPOINTER pValue,
-                        SQLINTEGER cbLen, SQLINTEGER *pcbLen) {
+                        SQLINTEGER cbLen, SQLINTEGER *pcbLen,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetEnvAttr(iCallOrRet, iRc, phenv, iAttribute, pValue,
                                    cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7850,13 +7916,14 @@ void TraceSQLTables(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                     SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                     SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
                     SQLCHAR *pTableName, SQLSMALLINT cbTableName,
-                    SQLCHAR *pTableType, SQLSMALLINT cbTableType) {
+                    SQLCHAR *pTableType, SQLSMALLINT cbTableType,
+                    char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLTables(
         iCallOrRet, iRc, phstmt, pCatalogName, cbCatalogName, pSchemaName,
         cbSchemaName, pTableName, cbTableName, pTableType, cbTableType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7864,13 +7931,14 @@ void TraceSQLColumns(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                      SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                      SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
                      SQLCHAR *pTableName, SQLSMALLINT cbTableName,
-                     SQLCHAR *pColumnName, SQLSMALLINT cbColumnName) {
+                     SQLCHAR *pColumnName, SQLSMALLINT cbColumnName,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColumns(
         iCallOrRet, iRc, phstmt, pCatalogName, cbCatalogName, pSchemaName,
         cbSchemaName, pTableName, cbTableName, pColumnName, cbColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7878,13 +7946,14 @@ void TraceSQLStatistics(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                         SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                         SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
                         SQLCHAR *pTableName, SQLSMALLINT cbTableName,
-                        SQLUSMALLINT hUnique, SQLUSMALLINT hReserved) {
+                        SQLUSMALLINT hUnique, SQLUSMALLINT hReserved,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLStatistics(iCallOrRet, iRc, phstmt, pCatalogName,
                                    cbCatalogName, pSchemaName, cbSchemaName,
                                    pTableName, cbTableName, hUnique, hReserved);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
     
@@ -7894,13 +7963,14 @@ void TraceSQLSpecialColumns(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                             SQLSMALLINT cbCatalogName, SQLCHAR *pSchemaName,
                             SQLSMALLINT cbSchemaName, SQLCHAR *pTableName,
                             SQLSMALLINT cbTableName, SQLUSMALLINT hScope,
-                            SQLUSMALLINT hNullable) {
+                            SQLUSMALLINT hNullable,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSpecialColumns(
         iCallOrRet, iRc, phstmt, hIdenType, pCatalogName, cbCatalogName,
         pSchemaName, cbSchemaName, pTableName, cbTableName, hScope, hNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7908,26 +7978,28 @@ void TraceSQLProcedureColumns(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                               SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                               SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
                               SQLCHAR *pProcName, SQLSMALLINT cbProcName,
-                              SQLCHAR *pColumnName, SQLSMALLINT cbColumnName) {
+                              SQLCHAR *pColumnName, SQLSMALLINT cbColumnName,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLProcedureColumns(
         iCallOrRet, iRc, phstmt, pCatalogName, cbCatalogName, pSchemaName,
         cbSchemaName, pProcName, cbProcName, pColumnName, cbColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLProcedures(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                         SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                         SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
-                        SQLCHAR *pProcName, SQLSMALLINT cbProcName) {
+                        SQLCHAR *pProcName, SQLSMALLINT cbProcName,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLProcedures(iCallOrRet, iRc, phstmt, pCatalogName,
                                    cbCatalogName, pSchemaName, cbSchemaName,
                                    pProcName, cbProcName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7937,7 +8009,8 @@ void TraceSQLForeignKeys(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLCHAR *pPkTableName, SQLSMALLINT cbPkTableName,
                          SQLCHAR *pFkCatalogName, SQLSMALLINT cbFkCatalogName,
                          SQLCHAR *pFkSchemaName, SQLSMALLINT cbFkSchemaName,
-                         SQLCHAR *pFkTableName, SQLSMALLINT cbFkTableName) {
+                         SQLCHAR *pFkTableName, SQLSMALLINT cbFkTableName,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLForeignKeys(
@@ -7945,29 +8018,31 @@ void TraceSQLForeignKeys(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
         cbPkSchemaName, pPkTableName, cbPkTableName, pFkCatalogName,
         cbFkCatalogName, pFkSchemaName, cbFkSchemaName, pFkTableName,
         cbFkTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLPrimaryKeys(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                          SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
-                         SQLCHAR *pTableName, SQLSMALLINT cbTableName) {
+                         SQLCHAR *pTableName, SQLSMALLINT cbTableName,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLPrimaryKeys(iCallOrRet, iRc, phstmt, pCatalogName,
                                     cbCatalogName, pSchemaName, cbSchemaName,
                                     pTableName, cbTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetTypeInfo(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                         SQLSMALLINT hType) {
+                         SQLSMALLINT hType,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetTypeInfo(iCallOrRet, iRc, phstmt, hType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -7975,38 +8050,41 @@ void TraceSQLColumnPrivileges(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                               SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                               SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
                               SQLCHAR *pTableName, SQLSMALLINT cbTableName,
-                              SQLCHAR *pColumnName, SQLSMALLINT cbColumnName) {
+                              SQLCHAR *pColumnName, SQLSMALLINT cbColumnName,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColumnPrivileges(
         iCallOrRet, iRc, phstmt, pCatalogName, cbCatalogName, pSchemaName,
         cbSchemaName, pTableName, cbTableName, pColumnName, cbColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLTablePrivileges(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                              SQLCHAR *pCatalogName, SQLSMALLINT cbCatalogName,
                              SQLCHAR *pSchemaName, SQLSMALLINT cbSchemaName,
-                             SQLCHAR *pTableName, SQLSMALLINT cbTableName) {
+                             SQLCHAR *pTableName, SQLSMALLINT cbTableName,
+                             char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLTablePrivileges(iCallOrRet, iRc, phstmt, pCatalogName,
                                         cbCatalogName, pSchemaName,
                                         cbSchemaName, pTableName, cbTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLConnectW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                       SQLWCHAR *wszDSN, SQLSMALLINT cchDSN, SQLWCHAR *wszUID,
                       SQLSMALLINT cchUID, SQLWCHAR *wszAuthStr,
-                      SQLSMALLINT cchAuthStr) {
+                      SQLSMALLINT cchAuthStr,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLConnectW(iCallOrRet, iRc, phdbc, wszDSN, cchDSN, wszUID,
                                  cchUID, wszAuthStr, cchAuthStr);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8015,50 +8093,54 @@ void TraceSQLDriverConnectW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                             SQLSMALLINT cchConnStrIn, SQLWCHAR *wszConnStrOut,
                             SQLSMALLINT cchConnStrOut,
                             SQLSMALLINT *pcchConnStrOut,
-                            SQLUSMALLINT hDriverCompletion) {
+                            SQLUSMALLINT hDriverCompletion,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDriverConnectW(
         iCallOrRet, iRc, phdbc, hwnd, wszConnStrIn, cchConnStrIn, wszConnStrOut,
         cchConnStrOut, pcchConnStrOut, hDriverCompletion);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLBrowseConnectW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                             SQLWCHAR *wszConnStrIn, SQLSMALLINT cchConnStrIn,
                             SQLWCHAR *wszConnStrOut, SQLSMALLINT cchConnStrOut,
-                            SQLSMALLINT *pcchConnStrOut) {
+                            SQLSMALLINT *pcchConnStrOut,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLBrowseConnectW(iCallOrRet, iRc, phdbc, wszConnStrIn,
                                        cchConnStrIn, wszConnStrOut,
                                        cchConnStrOut, pcchConnStrOut);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetInfoW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                       SQLUSMALLINT hInfoType, SQLPOINTER pwInfoValue,
-                      SQLSMALLINT cbLen, SQLSMALLINT *pcbLen) {
+                      SQLSMALLINT cbLen, SQLSMALLINT *pcbLen,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetInfoW(iCallOrRet, iRc, phdbc, hInfoType, pwInfoValue,
                                  cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLErrorW(int iCallOrRet, SQLRETURN iRc, SQLHENV phenv, SQLHDBC phdbc,
                     SQLHSTMT phstmt, SQLWCHAR *pwSqlState,
                     SQLINTEGER *piNativeError, SQLWCHAR *pwMessageText,
-                    SQLSMALLINT cchLen, SQLSMALLINT *pcchLen) {
+                    SQLSMALLINT cchLen, SQLSMALLINT *pcchLen,
+                    char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLErrorW(iCallOrRet, iRc, phenv, phdbc, phstmt,
                                pwSqlState, piNativeError, pwMessageText, cchLen,
                                pcchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8066,13 +8148,14 @@ void TraceSQLGetDiagRecW(int iCallOrRet, SQLRETURN iRc, SQLSMALLINT hHandleType,
                          SQLHANDLE pHandle, SQLSMALLINT hRecNumber,
                          SQLWCHAR *pwSqlState, SQLINTEGER *piNativeError,
                          SQLWCHAR *pwMessageText, SQLSMALLINT cchLen,
-                         SQLSMALLINT *pcchLen) {
+                         SQLSMALLINT *pcchLen,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDiagRecW(iCallOrRet, iRc, hHandleType, pHandle,
                                     hRecNumber, pwSqlState, piNativeError,
                                     pwMessageText, cchLen, pcchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8080,155 +8163,169 @@ void TraceSQLGetDiagFieldW(int iCallOrRet, SQLRETURN iRc,
                            SQLSMALLINT hHandleType, SQLHANDLE pHandle,
                            SQLSMALLINT hRecNumber, SQLSMALLINT hDiagIdentifier,
                            SQLPOINTER pwDiagInfo, SQLSMALLINT cbLen,
-                           SQLSMALLINT *pcbLen) {
+                           SQLSMALLINT *pcbLen,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDiagFieldW(iCallOrRet, iRc, hHandleType, pHandle,
                                       hRecNumber, hDiagIdentifier, pwDiagInfo,
                                       cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLExecDirectW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                         SQLWCHAR *pwCmd, SQLINTEGER cchLen) {
+                         SQLWCHAR *pwCmd, SQLINTEGER cchLen,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLExecDirectW(iCallOrRet, iRc, phstmt, pwCmd, cchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLNativeSqlW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                         SQLWCHAR *wszSqlStrIn, SQLINTEGER cchSqlStrIn,
                         SQLWCHAR *wszSqlStrOut, SQLINTEGER cchSqlStrOut,
-                        SQLINTEGER *pcchSqlStrOut) {
+                        SQLINTEGER *pcchSqlStrOut,
+                        char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLNativeSqlW(iCallOrRet, iRc, phdbc, wszSqlStrIn,
                                    cchSqlStrIn, wszSqlStrOut, cchSqlStrOut,
                                    pcchSqlStrOut);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetConnectAttrW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                              SQLINTEGER iAttribute, SQLPOINTER pwValue,
-                             SQLINTEGER cbLen, SQLINTEGER *pcbLen) {
+                             SQLINTEGER cbLen, SQLINTEGER *pcbLen,
+                             char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetConnectAttrW(iCallOrRet, iRc, phdbc, iAttribute,
                                         pwValue, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetConnectOptionW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
-                               SQLUSMALLINT hOption, SQLPOINTER pwValue) {
+                               SQLUSMALLINT hOption, SQLPOINTER pwValue,
+                               char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetConnectOptionW(iCallOrRet, iRc, phdbc, hOption,
                                           pwValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetStmtAttrW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLINTEGER iAttribute, SQLPOINTER pwValue,
-                          SQLINTEGER cbLen, SQLINTEGER *pcbLen) {
+                          SQLINTEGER cbLen, SQLINTEGER *pcbLen,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetStmtAttrW(iCallOrRet, iRc, phstmt, iAttribute,
                                      pwValue, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetConnectAttrW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
                              SQLINTEGER iAttribute, SQLPOINTER pwValue,
-                             SQLINTEGER cbLen) {
+                             SQLINTEGER cbLen,
+                             char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetConnectAttrW(iCallOrRet, iRc, phdbc, iAttribute,
                                         pwValue, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetConnectOptionW(int iCallOrRet, SQLRETURN iRc, SQLHDBC phdbc,
-                               SQLUSMALLINT hOption, SQLULEN pwValue) {
+                               SQLUSMALLINT hOption, SQLULEN pwValue,
+                               char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetConnectOptionW(iCallOrRet, iRc, phdbc, hOption,
                                           pwValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetStmtAttrW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLINTEGER iAttribute, SQLPOINTER pwValue,
-                          SQLINTEGER cbLen) {
+                          SQLINTEGER cbLen,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetStmtAttrW(iCallOrRet, iRc, phstmt, iAttribute,
                                      pwValue, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetCursorNameW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                             SQLWCHAR *pwCursorName, SQLSMALLINT cchLen,
-                            SQLSMALLINT *pcchLen) {
+                            SQLSMALLINT *pcchLen,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetCursorNameW(iCallOrRet, iRc, phstmt, pwCursorName,
                                        cchLen, pcchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLPrepareW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                      SQLWCHAR *pwCmd, SQLINTEGER cchLen) {
+                      SQLWCHAR *pwCmd, SQLINTEGER cchLen,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLPrepareW(iCallOrRet, iRc, phstmt, pwCmd, cchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetCursorNameW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                            SQLWCHAR *pwCursorName, SQLSMALLINT cchLen) {
+                            SQLWCHAR *pwCursorName, SQLSMALLINT cchLen,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetCursorNameW(iCallOrRet, iRc, phstmt, pwCursorName,
                                        cchLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLColAttributesW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                             SQLUSMALLINT hCol, SQLUSMALLINT hFieldIdentifier,
                             SQLPOINTER pwValue, SQLSMALLINT cbLen,
-                            SQLSMALLINT *pcbLen, SQLLEN *plValue) {
+                            SQLSMALLINT *pcbLen, SQLLEN *plValue,
+                            char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColAttributesW(iCallOrRet, iRc, phstmt, hCol,
                                        hFieldIdentifier, pwValue, cbLen, pcbLen,
                                        plValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLColAttributeW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                            SQLUSMALLINT hCol, SQLUSMALLINT hFieldIdentifier,
                            SQLPOINTER pwValue, SQLSMALLINT cbLen,
-                           SQLSMALLINT *pcbLen, SQLLEN *plValue) {
+                           SQLSMALLINT *pcbLen, SQLLEN *plValue,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColAttributeW(iCallOrRet, iRc, phstmt, hCol,
                                       hFieldIdentifier, pwValue, cbLen, pcbLen,
                                       plValue);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8236,25 +8333,27 @@ void TraceSQLDescribeColW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLUSMALLINT hCol, SQLWCHAR *pwColName,
                           SQLSMALLINT cchLen, SQLSMALLINT *pcchLen,
                           SQLSMALLINT *pDataType, SQLULEN *pColSize,
-                          SQLSMALLINT *pDecimalDigits, SQLSMALLINT *pNullable) {
+                          SQLSMALLINT *pDecimalDigits, SQLSMALLINT *pNullable,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLDescribeColW(iCallOrRet, iRc, phstmt, hCol, pwColName,
                                      cchLen, pcchLen, pDataType, pColSize,
                                      pDecimalDigits, pNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetDescFieldW(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                            SQLSMALLINT hRecNumber, SQLSMALLINT hFieldIdentifier,
                            SQLPOINTER pwValue, SQLINTEGER cbLen,
-                           SQLINTEGER *pcbLen) {
+                           SQLINTEGER *pcbLen,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDescFieldW(iCallOrRet, iRc, phdesc, hRecNumber,
                                       hFieldIdentifier, pwValue, cbLen, pcbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8263,24 +8362,26 @@ void TraceSQLGetDescRecW(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                          SQLSMALLINT cchName, SQLSMALLINT *pcchName,
                          SQLSMALLINT *phType, SQLSMALLINT *phSubType,
                          SQLLEN *plOctetLength, SQLSMALLINT *phPrecision,
-                         SQLSMALLINT *phScale, SQLSMALLINT *phNullable) {
+                         SQLSMALLINT *phScale, SQLSMALLINT *phNullable,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetDescRecW(
         iCallOrRet, iRc, phdesc, hRecNumber, pwName, cchName, pcchName, phType,
         phSubType, plOctetLength, phPrecision, phScale, phNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLSetDescFieldW(int iCallOrRet, SQLRETURN iRc, SQLHDESC phdesc,
                            SQLSMALLINT hRecNumber, SQLSMALLINT hFieldIdentifier,
-                           SQLPOINTER pwValue, SQLINTEGER cbLen) {
+                           SQLPOINTER pwValue, SQLINTEGER cbLen,
+                           char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSetDescFieldW(iCallOrRet, iRc, phdesc, hRecNumber,
                                       hFieldIdentifier, pwValue, cbLen);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8290,13 +8391,14 @@ void TraceSQLColumnPrivilegesW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                                SQLWCHAR *pwSchemaName,
                                SQLSMALLINT cchSchemaName, SQLWCHAR *pwTableName,
                                SQLSMALLINT cchTableName, SQLWCHAR *pwColumnName,
-                               SQLSMALLINT cchColumnName) {
+                               SQLSMALLINT cchColumnName,
+                               char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColumnPrivilegesW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwTableName, cchTableName, pwColumnName, cchColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8304,13 +8406,14 @@ void TraceSQLColumnsW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                       SQLWCHAR *pwCatalogName, SQLSMALLINT cchCatalogName,
                       SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
                       SQLWCHAR *pwTableName, SQLSMALLINT cchTableName,
-                      SQLWCHAR *pwColumnName, SQLSMALLINT cchColumnName) {
+                      SQLWCHAR *pwColumnName, SQLSMALLINT cchColumnName,
+                      char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLColumnsW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwTableName, cchTableName, pwColumnName, cchColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8322,7 +8425,8 @@ void TraceSQLForeignKeysW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLWCHAR *pwFkCatalogName,
                           SQLSMALLINT cchFkCatalogName,
                           SQLWCHAR *pwFkSchemaName, SQLSMALLINT cchFkSchemaName,
-                          SQLWCHAR *pwFkTableName, SQLSMALLINT cchFkTableName) {
+                          SQLWCHAR *pwFkTableName, SQLSMALLINT cchFkTableName,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLForeignKeysW(
@@ -8330,29 +8434,31 @@ void TraceSQLForeignKeysW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
         pwPkSchemaName, cchPkSchemaName, pwPkTableName, cchPkTableName,
         pwFkCatalogName, cchFkCatalogName, pwFkSchemaName, cchFkSchemaName,
         pwFkTableName, cchFkTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLGetTypeInfoW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
-                          SQLSMALLINT hType) {
+                          SQLSMALLINT hType,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLGetTypeInfoW(iCallOrRet, iRc, phstmt, hType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLPrimaryKeysW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                           SQLWCHAR *pwCatalogName, SQLSMALLINT cchCatalogName,
                           SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
-                          SQLWCHAR *pwTableName, SQLSMALLINT cchTableName) {
+                          SQLWCHAR *pwTableName, SQLSMALLINT cchTableName,
+                          char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLPrimaryKeysW(iCallOrRet, iRc, phstmt, pwCatalogName,
                                      cchCatalogName, pwSchemaName,
                                      cchSchemaName, pwTableName, cchTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8362,26 +8468,28 @@ void TraceSQLProcedureColumnsW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                                SQLWCHAR *pwSchemaName,
                                SQLSMALLINT cchSchemaName, SQLWCHAR *pwProcName,
                                SQLSMALLINT cchProcName, SQLWCHAR *pwColumnName,
-                               SQLSMALLINT cchColumnName) {
+                               SQLSMALLINT cchColumnName,
+                               char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLProcedureColumnsW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwProcName, cchProcName, pwColumnName, cchColumnName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
 void TraceSQLProceduresW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLWCHAR *pwCatalogName, SQLSMALLINT cchCatalogName,
                          SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
-                         SQLWCHAR *pwProcName, SQLSMALLINT cchProcName) {
+                         SQLWCHAR *pwProcName, SQLSMALLINT cchProcName,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLProceduresW(iCallOrRet, iRc, phstmt, pwCatalogName,
                                     cchCatalogName, pwSchemaName, cchSchemaName,
                                     pwProcName, cchProcName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8390,14 +8498,15 @@ void TraceSQLSpecialColumnsW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                              SQLSMALLINT cchCatalogName, SQLWCHAR *pwSchemaName,
                              SQLSMALLINT cchSchemaName, SQLWCHAR *pwTableName,
                              SQLSMALLINT cchTableName, SQLUSMALLINT hScope,
-                             SQLUSMALLINT hNullable) {
+                             SQLUSMALLINT hNullable,
+                             char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLSpecialColumnsW(
         iCallOrRet, iRc, phstmt, hIdenType, pwCatalogName, cchCatalogName,
         pwSchemaName, cchSchemaName, pwTableName, cchTableName, hScope,
         hNullable);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8405,13 +8514,14 @@ void TraceSQLStatisticsW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                          SQLWCHAR *pwCatalogName, SQLSMALLINT cchCatalogName,
                          SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
                          SQLWCHAR *pwTableName, SQLSMALLINT cchTableName,
-                         SQLUSMALLINT hUnique, SQLUSMALLINT hReserved) {
+                         SQLUSMALLINT hUnique, SQLUSMALLINT hReserved,
+                         char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLStatisticsW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwTableName, cchTableName, hUnique, hReserved);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8419,13 +8529,14 @@ void TraceSQLTablePrivilegesW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                               SQLWCHAR *pwCatalogName,
                               SQLSMALLINT cchCatalogName,
                               SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
-                              SQLWCHAR *pwTableName, SQLSMALLINT cchTableName) {
+                              SQLWCHAR *pwTableName, SQLSMALLINT cchTableName,
+                              char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLTablePrivilegesW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwTableName, cchTableName);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
@@ -8433,13 +8544,14 @@ void TraceSQLTablesW(int iCallOrRet, SQLRETURN iRc, SQLHSTMT phstmt,
                      SQLWCHAR *pwCatalogName, SQLSMALLINT cchCatalogName,
                      SQLWCHAR *pwSchemaName, SQLSMALLINT cchSchemaName,
                      SQLWCHAR *pwTableName, SQLSMALLINT cchTableName,
-                     SQLWCHAR *pwTableType, SQLSMALLINT cchTableType) {
+                     SQLWCHAR *pwTableType, SQLSMALLINT cchTableType,
+                     char const *szCallerFile, int iCallerLine) {
     if (getRsLoglevel() >= LOG_LEVEL_DEBUG) {
         RsTrace logger;
         logger.TraceSQLTablesW(
         iCallOrRet, iRc, phstmt, pwCatalogName, cchCatalogName, pwSchemaName,
         cchSchemaName, pwTableName, cchTableName, pwTableType, cchTableType);
-        logger.process();
+        logger.process(szCallerFile, iCallerLine);
     }
 }
 
