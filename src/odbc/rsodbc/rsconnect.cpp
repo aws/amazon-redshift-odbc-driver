@@ -304,6 +304,249 @@ error:
 
 /*====================================================================================================================================================*/
 
+/**
+ * @brief True when a browse call starts a new browse, so its log settings come
+ *        from that call's input. A follow-up call's settings come from the
+ *        whole browse string, in RS_SQLBrowseConnect.
+ */
+static bool browseStartsNow(SQLHDBC phdbc) {
+    return VALID_HDBC(phdbc) && ((RS_CONN_INFO *)phdbc)->iBrowseIteration == 0;
+}
+
+/**
+ * @brief Ends the log settings change a connect made: the settings stay in use
+ *        if the connect succeeded, and are dropped if it failed or was
+ *        cancelled. Call after the connect's return is logged, so the whole
+ *        attempt lands in the log it asked for. For example, a connect with
+ *        LogPath=/tmp/a and a wrong password logs its failure to /tmp/a. Then
+ *        logging goes back to the settings in use before it.
+ * @param phdbc The connection handle.
+ * @param rc The connect result.
+ */
+static void finishLogChange(SQLHDBC phdbc, SQLRETURN rc) {
+    if (!VALID_HDBC(phdbc)) {
+        return;
+    }
+    // SQL_NEED_DATA: a browse is not finished, so its settings stay open for
+    // the next call.
+    if (rc == SQL_NEED_DATA) {
+        return;
+    }
+    RS_CONN_INFO *pConn = (RS_CONN_INFO *)phdbc;
+    endLogChange(&pConn->logChange, SQL_SUCCEEDED(rc) ? 1 : 0);
+    pConn->logChange = {};
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Logs a warning for each DSN log value readLogSettingsFromDsn ignored.
+ * @param ignored The RS_DSN_LOG_* bits it returned.
+ */
+static void warnIgnoredDsnLogSettings(int ignored) {
+    if (ignored & RS_DSN_LOG_LEVEL_IGNORED) {
+        RS_LOG_WARN("RSCNN", "Ignoring LogLevel from the DSN: "
+                             "not a whole number from 0 to 6");
+    }
+    if (ignored & RS_DSN_LOG_LEVEL_TOO_LONG) {
+        RS_LOG_WARN("RSCNN", "Ignoring LogLevel from the DSN: too long");
+    }
+    if (ignored & RS_DSN_LOG_PATH_IGNORED) {
+        RS_LOG_WARN("RSCNN", "Ignoring LogPath from the DSN: too long");
+    }
+}
+
+/**
+ * @brief Reads a DSN's own LogLevel and LogPath into pConnectProps. A value
+ *        that is not valid or too long is ignored; the caller logs it with
+ *        warnIgnoredDsnLogSettings.
+ * @param szDSN The data source name.
+ * @param pConnectProps Receives the values read.
+ * @return The RS_DSN_LOG_* bits of the values ignored.
+ */
+int readLogSettingsFromDsn(char *szDSN, RS_CONNECT_PROPS_INFO *pConnectProps) {
+    int ignored{0};
+    bool tooLong{false};
+    char szDsnLogLevel[MAX_NUMBER_BUF_LEN] = {0};
+    if (RS_CONN_INFO::readLogValFromDsn(szDSN, RS_LOG_LEVEL_OPTION_NAME, szDsnLogLevel, MAX_NUMBER_BUF_LEN, &tooLong)) {
+        // parseLogLevelValue returns -1 for anything but 0 to 6, such as 100.
+        int const level{parseLogLevelValue(szDsnLogLevel)};
+        if (level >= 0) {
+            pConnectProps->iLogLevel = level;
+        } else {
+            ignored |= RS_DSN_LOG_LEVEL_IGNORED;
+        }
+    } else if (tooLong) {
+        ignored |= RS_DSN_LOG_LEVEL_TOO_LONG;
+    }
+    char szDsnLogPath[MAX_LOG_PATH_LEN] = {0};
+    if (RS_CONN_INFO::readLogValFromDsn(szDSN, RS_LOG_PATH_OPTION_NAME, szDsnLogPath, MAX_LOG_PATH_LEN, &tooLong)) {
+        if (isLogPathUsable(szDsnLogPath)) {
+            rs_strncpy_safe(pConnectProps->szLogPath, szDsnLogPath, MAX_LOG_PATH_LEN);
+        } else {
+            ignored |= RS_DSN_LOG_PATH_IGNORED;
+        }
+    } else if (tooLong) {
+        ignored |= RS_DSN_LOG_PATH_IGNORED;
+    }
+    return ignored;
+}
+
+/**
+ * @brief Reads a connection-string LogLevel or LogPath into pConnectProps,
+ *        over the DSN's value. A value that is empty or not valid is ignored,
+ *        so the DSN's value stays in use.
+ * @param pname The key.
+ * @param pval The value; nullptr is allowed.
+ * @param pConnectProps Receives the value read.
+ * @param logIgnored true to log a warning for an ignored value.
+ * @return true if pname is LogLevel or LogPath.
+ */
+static bool readLogSettingFromConnStr(char const *pname, char const *pval,
+                                      RS_CONNECT_PROPS_INFO *pConnectProps,
+                                      bool logIgnored) {
+    if (_stricmp(pname, RS_LOG_LEVEL_OPTION_NAME) == 0) {
+        if (pval && pval[0] != '\0') {
+            int const level{parseLogLevelValue(pval)};
+            if (level >= 0) {
+                pConnectProps->iLogLevel = level;
+            } else if (logIgnored) {
+                RS_LOG_WARN("RSCNN",
+                            "Ignoring LogLevel from the connection string: "
+                            "not a whole number from 0 to 6");
+            }
+        }
+        return true;
+    }
+    if (_stricmp(pname, RS_LOG_PATH_OPTION_NAME) == 0) {
+        if (pval && pval[0] != '\0') {
+            if (isLogPathUsable(pval)) {
+                rs_strncpy_safe(pConnectProps->szLogPath, pval,
+                                MAX_LOG_PATH_LEN);
+            } else if (logIgnored) {
+                RS_LOG_WARN("RSCNN",
+                            "Ignoring LogPath from the connection string: "
+                            "too long");
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Applies a connect's LogLevel and LogPath before anything for the
+ *        connect is logged, so the whole attempt lands in the log it asks
+ *        for. Only the DSN name and the DSN's and the connection string's
+ *        LogLevel and LogPath are read here, with the connect's precedence:
+ *        connection string, then DSN. A setting neither sets keeps its
+ *        current value; a connect whose DSN cannot be read uses the
+ *        connection string's settings only.
+ * @param phdbc The connection handle.
+ * @param szDsnName The DSN SQLConnect received, or nullptr to take it from
+ *        szConnStr.
+ * @param cchDsnName The length of szDsnName, or SQL_NTS.
+ * @param szConnStr The connection string, or nullptr.
+ * @param cbConnStr The length of szConnStr, or SQL_NTS.
+ */
+static void startLogChange(SQLHDBC phdbc, SQLCHAR *szDsnName,
+                           SQLINTEGER cchDsnName, SQLCHAR *szConnStr,
+                           SQLINTEGER cbConnStr) {
+    if (!VALID_HDBC(phdbc)) {
+        return;
+    }
+    RS_CONN_INFO *pConn = (RS_CONN_INFO *)phdbc;
+    // Logging is best-effort: a failure here leaves logging as it is, and the
+    // connect goes on. Nothing may throw into the ODBC caller.
+    try {
+        // On the heap: the properties are too large for the stack of a
+        // driver-manager thread.
+        std::unique_ptr<RS_CONNECT_PROPS_INFO> const pProps{
+            new RS_CONNECT_PROPS_INFO()};
+        StringMap settings{createCaseInsensitiveMap()};
+        std::string connStr;
+        // The connection string can hold a password.
+        auto const zeroGuard = make_scope_exit([&]() noexcept {
+            rs_secure_zero(&connStr[0], connStr.size());
+            for (auto &setting : settings) {
+                rs_secure_zero(&setting.second[0], setting.second.size());
+            }
+        });
+
+        // A negative length other than SQL_NTS is not read here; the connect
+        // reports it (HY090).
+        if (szConnStr != nullptr && (cbConnStr == SQL_NTS || cbConnStr > 0)) {
+            connStr = cbConnStr == SQL_NTS
+                          ? std::string((char *)szConnStr)
+                          : std::string((char *)szConnStr, cbConnStr);
+            settings = parseConnectionString(connStr);
+        }
+
+        if (szDsnName != nullptr && (cchDsnName == SQL_NTS || cchDsnName > 0)) {
+            std::string const dsnName = cchDsnName == SQL_NTS
+                                            ? std::string((char *)szDsnName)
+                                            : std::string((char *)szDsnName, cchDsnName);
+            rs_strncpy_safe(pProps->szDSN, dsnName.c_str(), sizeof(pProps->szDSN));
+        } else if (szDsnName == nullptr) {
+            auto const dsn = settings.find(RS_DSN);
+            if (dsn != settings.end()) {
+                rs_strncpy_safe(pProps->szDSN, dsn->second.c_str(),
+                                sizeof(pProps->szDSN));
+            }
+        }
+
+        int dsnIgnored{0};
+        if (pProps->szDSN[0] != '\0') {
+            dsnIgnored = readLogSettingsFromDsn(pProps->szDSN, pProps.get());
+        }
+        for (auto const &setting : settings) {
+            readLogSettingFromConnStr(setting.first.c_str(), setting.second.c_str(),
+                                      pProps.get(), false);
+        }
+
+        pConn->logChange = initTraceFromConnectionString(pProps.get());
+        // Logged after the switch, so the warnings go into the log now in use.
+        warnIgnoredDsnLogSettings(dsnIgnored);
+    } catch (std::exception const &) {
+        // A change already applied stays in pConn->logChange, so the connect
+        // still ends it.
+    }
+}
+
+/**
+ * @brief startLogChange for the Unicode connect functions.
+ * @param phdbc The connection handle.
+ * @param wszDsnName The DSN SQLConnectW received, or nullptr.
+ * @param cchDsnName The length of wszDsnName, or SQL_NTS.
+ * @param wszConnStr The connection string, or nullptr.
+ * @param cchConnStr The length of wszConnStr, or SQL_NTS.
+ */
+static void startLogChangeW(SQLHDBC phdbc, SQLWCHAR *wszDsnName,
+                            SQLINTEGER cchDsnName, SQLWCHAR *wszConnStr,
+                            SQLINTEGER cchConnStr) {
+    char *szDsnName = nullptr;
+    char *szConnStr = nullptr;
+
+    if (wszDsnName != nullptr) {
+        sqlwchar_to_utf8_alloc(wszDsnName, cchDsnName, &szDsnName);
+    }
+    if (wszConnStr != nullptr) {
+        sqlwchar_to_utf8_alloc(wszConnStr, cchConnStr, &szConnStr);
+    }
+
+    startLogChange(phdbc, (SQLCHAR *)szDsnName, SQL_NTS, (SQLCHAR *)szConnStr,
+                   SQL_NTS);
+
+    szDsnName = (char *)rs_free(szDsnName);
+    if (szConnStr != nullptr) {
+        // The connection string can hold a password.
+        rs_secure_zero(szConnStr, strlen(szConnStr));
+    }
+    szConnStr = (char *)rs_free(szConnStr);
+}
+
+/*====================================================================================================================================================*/
+
 //---------------------------------------------------------------------------------------------------------igarish
 // SQLConnect establishes connections to a driver and a data source. 
 // The connection handle references storage of all information about the connection to the data source, 
@@ -320,6 +563,7 @@ SQLRETURN  SQL_API SQLConnect(SQLHDBC phdbc,
     SQLRETURN rc;
 
     beginApiMutex(NULL, (RS_CONN_INFO *)phdbc);
+    startLogChange(phdbc, szDSN, cchDSN, nullptr, 0);
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLConnect(FUNC_CALL, 0, phdbc, szDSN, cchDSN, szUID, cchUID, szAuthStr, cchAuthStr);
@@ -328,6 +572,7 @@ SQLRETURN  SQL_API SQLConnect(SQLHDBC phdbc,
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLConnect(FUNC_RETURN, rc, phdbc, szDSN, cchDSN, szUID, cchUID, szAuthStr, cchAuthStr);
+    finishLogChange(phdbc, rc);
 
     endApiMutex(NULL, (RS_CONN_INFO *)phdbc);
 
@@ -427,6 +672,7 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLConnect(SQLHDBC phdbc,
         // Read properties using DSN
         if (!pConn->iInternal) {
             pConn->readMoreConnectPropsFromRegistry(FALSE);
+
         }
 
 		// Check for AuthProfile
@@ -473,13 +719,14 @@ SQLRETURN SQL_API SQLConnectW(SQLHDBC phdbc, SQLWCHAR *wszDSN,
                               SQLSMALLINT cchUID, SQLWCHAR *wszAuthStr,
                               SQLSMALLINT cchAuthStr) 
 {
-    SQLRETURN rc;
+    SQLRETURN rc = SQL_ERROR;
     char szDsnName[MAX_IDEN_LEN] = {0};
     char szUserName[MAX_IDEN_LEN] = {0};
     char szPassword[MAX_IDEN_LEN] = {0};
     size_t copiedChars = 0, totalCharsNeeded = 0;
 
     beginApiMutex(NULL, phdbc);
+    startLogChangeW(phdbc, wszDSN, cchDSN, nullptr, 0);
 
     if (IS_TRACE_LEVEL_API_CALL())
         TraceSQLConnectW(FUNC_CALL, 0, phdbc, wszDSN, cchDSN, wszUID, cchUID,
@@ -495,6 +742,7 @@ SQLRETURN SQL_API SQLConnectW(SQLHDBC phdbc, SQLWCHAR *wszDSN,
         if (IS_TRACE_LEVEL_API_CALL())
             TraceSQLConnectW(FUNC_RETURN, rc, phdbc, wszDSN, cchDSN, wszUID,
                              cchUID, wszAuthStr, cchAuthStr);
+        finishLogChange(phdbc, rc);
 
         endApiMutex(NULL, phdbc);
     });
@@ -566,6 +814,7 @@ SQLRETURN SQL_API SQLDriverConnect(SQLHDBC            phdbc,
     SQLRETURN rc;
 
     beginApiMutex(NULL, phdbc);
+    startLogChange(phdbc, nullptr, 0, szConnStrIn, cbConnStrIn);
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLDriverConnect(FUNC_CALL, 0, phdbc, hwnd, szConnStrIn, cbConnStrIn, szConnStrOut, cbConnStrOut, pcbConnStrOut, hDriverCompletion);
@@ -574,6 +823,7 @@ SQLRETURN SQL_API SQLDriverConnect(SQLHDBC            phdbc,
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLDriverConnect(FUNC_RETURN, rc, phdbc, hwnd, szConnStrIn, cbConnStrIn, szConnStrOut, cbConnStrOut, pcbConnStrOut, hDriverCompletion);
+    finishLogChange(phdbc, rc);
 
     endApiMutex(NULL, phdbc);
 
@@ -905,7 +1155,6 @@ SQLRETURN SQL_API RS_CONN_INFO::RS_SQLDriverConnect(SQLHDBC            phdbc,
 
         // Parse the input string for all
         pConn->parseConnectString((char *)szConnStrIn, cbConnStrIn, TRUE , FALSE);
-        initTraceFromConnectionString(pConn->pConnectProps);
 
         if(hDriverCompletion == SQL_DRIVER_NOPROMPT)
             iPrompt = FALSE;
@@ -1067,7 +1316,7 @@ SQLRETURN SQL_API SQLDriverConnectW(SQLHDBC             phdbc,
                                     SQLSMALLINT*        pcchConnStrOut,
                                     SQLUSMALLINT        hDriverCompletion)
 {
-    SQLRETURN rc = SQL_SUCCESS;
+    SQLRETURN rc = SQL_ERROR;
     char *szConnStrIn = NULL;
     size_t szConnStrInLen = 0;
     size_t copiedChars = 0;
@@ -1076,6 +1325,7 @@ SQLRETURN SQL_API SQLDriverConnectW(SQLHDBC             phdbc,
     RS_CONN_INFO *pConn = nullptr;
 
     beginApiMutex(NULL, phdbc);
+    startLogChangeW(phdbc, nullptr, 0, wszConnStrIn, cchConnStrIn);
 
     if (IS_TRACE_LEVEL_API_CALL()) {
         TraceSQLDriverConnectW(FUNC_CALL, 0, phdbc, hwnd, wszConnStrIn,
@@ -1095,6 +1345,7 @@ SQLRETURN SQL_API SQLDriverConnectW(SQLHDBC             phdbc,
                                    cchConnStrIn, wszConnStrOut, copiedChars,
                                    pcchConnStrOut, hDriverCompletion);
         }
+        finishLogChange(phdbc, rc);
 
         endApiMutex(NULL, phdbc);
     });
@@ -1233,6 +1484,9 @@ SQLRETURN SQL_API SQLBrowseConnect(SQLHDBC          phdbc,
     SQLRETURN rc;
 
     beginApiMutex(NULL, phdbc);
+    if (browseStartsNow(phdbc)) {
+        startLogChange(phdbc, nullptr, 0, szConnStrIn, cbConnStrIn);
+    }
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLBrowseConnect(FUNC_CALL, 0, phdbc, szConnStrIn, cbConnStrIn, szConnStrOut, cbConnStrOut, pcbConnStrOut);
@@ -1241,6 +1495,7 @@ SQLRETURN SQL_API SQLBrowseConnect(SQLHDBC          phdbc,
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLBrowseConnect(FUNC_RETURN, rc, phdbc, szConnStrIn, cbConnStrIn, szConnStrOut, cbConnStrOut, pcbConnStrOut);
+    finishLogChange(phdbc, rc);
 
     endApiMutex(NULL, phdbc);
 
@@ -1310,6 +1565,14 @@ SQLRETURN SQL_API RS_CONN_INFO::RS_SQLBrowseConnect(SQLHDBC          phdbc,
 
     (pConn->iBrowseIteration)++;
 
+    // A follow-up call: the settings come from the whole browse string, so a
+    // DSN named by an earlier call still applies.
+    if (pConn->iBrowseIteration > 1) {
+        // End the previous call's change before this one replaces it.
+        finishLogChange(phdbc, SQL_ERROR);
+        startLogChange(phdbc, nullptr, 0, (SQLCHAR *)pConn->getConnectStr(), SQL_NTS);
+    }
+
     pConnStr = pConn->getConnectStr();
     
     iNeedMoreData = RS_CONN_INFO::doesNeedMoreBrowseConnectStr(pConnStr, (char *)szConnStrOut, cbConnStrOut, pcbConnStrOut, pConn->iBrowseIteration, pConn);
@@ -1334,7 +1597,6 @@ SQLRETURN SQL_API RS_CONN_INFO::RS_SQLBrowseConnect(SQLHDBC          phdbc,
 
     // Parse the input string for all
     pConn->parseConnectString(pConnStr, SQL_NTS, TRUE, FALSE);
-    initTraceFromConnectionString(pConn->pConnectProps);
 
     if (pConnectProps->szDSN[0] != '\0')
     {
@@ -1422,7 +1684,7 @@ SQLRETURN SQL_API SQLBrowseConnectW(SQLHDBC      phdbc,
                                     SQLSMALLINT  cchConnStrOut,
                                     SQLSMALLINT* pcchConnStrOut)
 {
-    SQLRETURN   rc = SQL_SUCCESS;
+    SQLRETURN   rc = SQL_ERROR;
     char*       szConnStrIn   = nullptr;
     size_t      szConnStrInLen = 0;
     size_t      copiedChars   = 0;
@@ -1435,6 +1697,9 @@ SQLRETURN SQL_API SQLBrowseConnectW(SQLHDBC      phdbc,
     }
 
     beginApiMutex(NULL, phdbc);
+    if (browseStartsNow(phdbc)) {
+        startLogChangeW(phdbc, nullptr, 0, wszConnStrIn, cchConnStrIn);
+    }
 
     if (IS_TRACE_LEVEL_API_CALL()) {
         TraceSQLBrowseConnectW(FUNC_CALL, 0, phdbc,
@@ -1461,6 +1726,7 @@ SQLRETURN SQL_API SQLBrowseConnectW(SQLHDBC      phdbc,
                                    (SQLSMALLINT)copiedChars,
                                    pcchConnStrOut);
         }
+        finishLogChange(phdbc, rc);
 
         endApiMutex(NULL, phdbc);
     });
@@ -1476,14 +1742,16 @@ SQLRETURN SQL_API SQLBrowseConnectW(SQLHDBC      phdbc,
         addError(&pConn->pErrorList, "HY001",
                  "Memory allocation failure converting connection string", 0,
                  NULL);
-        return SQL_ERROR;  // traceGuard will fire
+        rc = SQL_ERROR;
+        return rc;  // traceGuard will fire
     }
 
     // ---- Validate output buffer length ----
     if (wszConnStrOut && cchConnStrOut < 0) {
         addError(&pConn->pErrorList, "HY090",
                  "Invalid buffer length specified (must be >= 0)", 0, NULL);
-        return SQL_ERROR;  // traceGuard will fire
+        rc = SQL_ERROR;
+        return rc;  // traceGuard will fire
     }
 
     // ---- Internal ANSI buffer for RS_SQLBrowseConnect ----
@@ -1599,7 +1867,11 @@ SQLRETURN  SQL_API SQLDisconnect(SQLHDBC phdbc)
 
         // Reset browse connect state so a subsequent SQLBrowseConnect
         // starts a fresh iteration (per ODBC spec, SQLDisconnect
-        // returns the connection to an unconnected state).
+        // returns the connection to an unconnected state). A browse left at
+        // SQL_NEED_DATA ends its log change as a failed connect.
+        if (pConn->iBrowseIteration > 0) {
+            finishLogChange(phdbc, SQL_ERROR);
+        }
         pConn->iBrowseIteration = 0;
     }
 
@@ -1659,6 +1931,12 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLFreeConnect(SQLHDBC phdbc)
 
         // Clear error list
         pConn->pErrorList = clearErrorList(pConn->pErrorList);
+
+        // A browse left at SQL_NEED_DATA ends its log change as a failed
+        // connect, as SQLDisconnect does.
+        if (pConn->iBrowseIteration > 0) {
+            finishLogChange(phdbc, SQL_ERROR);
+        }
 
         // close/free statement
         curr = pConn->phstmtHead;
@@ -3029,15 +3307,9 @@ int RS_CONN_INFO::parseConnectString(char *szConnStrIn, size_t cbConnStrIn, int 
               pConnectProps->iMaxLongVarcharSize = RS_MAX_VARCHAR_COLUMN_SIZE;
             }
           }
-        } else if (_stricmp(pname, RS_LOG_LEVEL_OPTION_NAME) == 0) {
-          if (pval) {
-            sscanf(pval, "%d", &pConnectProps->iLogLevel);
-          }
-        } else if (_stricmp(pname, RS_LOG_PATH_OPTION_NAME) == 0) {
-          if (pval) {
-            strncpy(pConnectProps->szLogPath, pval,
-                    sizeof(pConnectProps->szLogPath));
-          }
+        } else if (readLogSettingFromConnStr(pname, pval, pConnectProps,
+                                             true)) {
+          // LogLevel or LogPath, read by readLogSettingFromConnStr.
         }
 #ifdef WIN32
         else if (_stricmp(pname, RS_KERBEROS_API) == 0 ||
@@ -3120,6 +3392,11 @@ void RS_CONN_INFO::resetConnectProps()
 	pConnectProps->pInitializationString = (char *)rs_free(pConnectProps->pInitializationString);
 
     pConnectProps->iTraceLevel = DEFAULT_TRACE_LEVEL;
+
+    // Mark LogLevel and LogPath as not set (-1 and empty), so a reused HDBC
+    // does not carry the previous connection's values into the next one.
+    pConnectProps->iLogLevel = -1;
+    pConnectProps->szLogPath[0] = '\0';
 
     // Default CSC options
     pConnectProps->iCscEnable = FALSE;
@@ -4109,6 +4386,33 @@ void RS_CONN_INFO::readIamConnectPropsFromRegistry()
 
       }
     }
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Reads a LogLevel or LogPath value from the DSN's section.
+ * @param szDSN The data source name.
+ * @param pKey The key to read.
+ * @param pVal Receives the value; empty when false is returned.
+ * @param iValLen Size of pVal, the terminating null included.
+ * @param pTooLong Must not be nullptr. Set to whether the value fills pVal and
+ *        may be cut off.
+ * @return true if a value was read whole; false if the key is absent or empty,
+ *         or the value is too long.
+ */
+bool RS_CONN_INFO::readLogValFromDsn(char *szDSN, char const *pKey, char *pVal, int iValLen, bool *pTooLong)
+{
+    char szNoValue[] = "";
+    char szOdbcIni[] = ODBC_INI;
+    int const len{RS_SQLGetPrivateProfileString(szDSN, const_cast<char *>(pKey), szNoValue, pVal, iValLen, szOdbcIni)};
+    pVal[iValLen - 1] = '\0';
+    *pTooLong = len >= iValLen - 1;
+    if (*pTooLong) {
+        pVal[0] = '\0';
+        return false;
+    }
+    return pVal[0] != '\0';
 }
 
 /*====================================================================================================================================================*/

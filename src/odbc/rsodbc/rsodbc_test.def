@@ -120,6 +120,17 @@ EXPORTS
     RS_SQLSetDescField
 	initializeLoggingWithGlobalLogVars
 	shutdownLogging
+	; Per-connection log settings (referenced by unit tests).
+	getGlobalLogVars
+	resolveLogSettings
+	readLogSettingsFromDsn
+	initTraceFromConnectionString
+	endLogChange
+	parseLogLevelValue
+	captureLogBaseline
+	highestDsnLogLevel
+	startPreConnectCapture
+	?warnIfSensitiveLogLevelBestEffort@@YA_NP6AXXZ@Z
 	RS_LOG_FATAL_
 	RS_LOG_ERROR_
 	RS_LOG_WARN_

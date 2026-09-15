@@ -23,6 +23,7 @@
 #include <regex>
 #include <string>
 #include <iostream>
+#include <fstream>
 #include <codecvt>
 #include <optional>
 #include <mutex>
@@ -54,6 +55,24 @@
 #if defined LINUX 
 static int gInitGlobalVars = 0;
 #endif
+
+// Guards the process-wide log settings and the four variables below it.
+static std::mutex gLogConfigLock;
+// Settings a failed connect goes back to: those of the newest connect that
+// succeeded, or the ones read when the driver loaded.
+static RS_LOG_VARS gConfirmedLogVars{};
+// The id of the connect whose settings gConfirmedLogVars holds; 0 for the
+// ones read when the driver loaded.
+static uint64_t gConfirmedLogChangeId = 0;
+// The id given to the newest connect that applied its log settings.
+static uint64_t gLastLogChangeId = 0;
+// Whether the newest connect has ended, so no connect's settings are pending.
+static bool gLastLogChangeEnded = true;
+// Lines from before the first connect, kept when the connect that ended the
+// capture could not build its logger, for the next connect that builds one.
+static std::vector<std::pair<int, std::string>> gKeptCapturedLines;
+// The level up to which the logger in use wrote gKeptCapturedLines already.
+static int gKeptCapturedWrittenUpTo = LOG_LEVEL_OFF;
 
 static const RS_MAP_SQL_STATE   gMapToODBC2SqlState[] =
 {
@@ -9370,31 +9389,420 @@ void setTraceLevelAndFile(int iTracelLevel, char *pTraceFile) {
     }
 }
 
-// Set trace level and trace file info from connection string properties
-int readAndSetLogInfoFromConnectionString(
-    RS_CONNECT_PROPS_INFO *pConnectProps) {
+/**
+ * @brief Reads a LogLevel value: a whole number from LOG_LEVEL_OFF to
+ *        LOG_LEVEL_TRACE, with optional surrounding spaces.
+ * @param pVal The text; nullptr, blank or anything else is not a level.
+ * @return The level, or -1 if the text is not a valid level.
+ */
+int parseLogLevelValue(char const *pVal) {
+    if (pVal == nullptr) {
+        return -1;
+    }
+    std::string text{pVal};
+    trim(text);
+    if (text.empty() || !isDigitStr(text.c_str(), (int)text.size())) {
+        return -1;
+    }
+    long const level{strtol(text.c_str(), nullptr, 10)};
+    return level <= LOG_LEVEL_TRACE ? (int)level : -1;
+}
+
+/**
+ * @brief Tells whether a LogPath leaves room for the log file name.
+ * @param pPath The LogPath; nullptr is not usable.
+ * @return 1 if LogPath, a separator and TRACE_FILE_NAME fit in
+ *         RS_MAX_TRACE_FILE_LEN - 1 characters, 0 otherwise.
+ */
+int isLogPathUsable(char const *pPath) {
+    if (pPath == nullptr) {
+        return 0;
+    }
+    size_t const length{strlen(pPath) + strlen(PATH_SEPARATOR) +
+                        strlen(TRACE_FILE_NAME)};
+    return length < RS_MAX_TRACE_FILE_LEN ? 1 : 0;
+}
+
+int highestDsnLogLevel(int *pAnyLogPath) {
+    int highest{LOG_LEVEL_OFF};
+    if (pAnyLogPath != nullptr) {
+        *pAnyLogPath = 0;
+    }
+#ifdef WIN32
+    HKEY const roots[]{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    for (HKEY const root : roots) {
+        HKEY hOdbcIni;
+        if (RegOpenKeyEx(root, "SOFTWARE\\ODBC\\ODBC.INI", 0, KEY_READ,
+                         &hOdbcIni) != ERROR_SUCCESS) {
+            continue;
+        }
+        char szDsn[MAX_PATH + 1];
+        DWORD cchDsn{sizeof(szDsn)};
+        for (DWORD i{0}; RegEnumKeyEx(hOdbcIni, i, szDsn, &cchDsn, nullptr,
+                                      nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+             ++i, cchDsn = sizeof(szDsn)) {
+            // ODBC holds the global settings; ODBC Data Sources lists DSNs.
+            if (_stricmp(szDsn, ODBC_SECTION_NAME) == 0 ||
+                _stricmp(szDsn, "ODBC Data Sources") == 0) {
+                continue;
+            }
+            char szLevel[MAX_NUMBER_BUF_LEN + 1]{};
+            readRegistryKey(hOdbcIni, szDsn, (char *)RS_LOG_LEVEL_OPTION_NAME,
+                            szLevel, sizeof(szLevel));
+            highest = (std::max)(highest, parseLogLevelValue(szLevel));
+            char szPath[MAX_PATH + 1]{};
+            readRegistryKey(hOdbcIni, szDsn, (char *)RS_LOG_PATH_OPTION_NAME,
+                            szPath, sizeof(szPath));
+            if (pAnyLogPath != nullptr && szPath[0] != '\0') {
+                *pAnyLogPath = 1;
+            }
+        }
+        RegCloseKey(hOdbcIni);
+    }
+    return highest;
+#else
+    char szIniPath[MAX_PATH + 1]{};
+    RsIni::getFullOdbcIniPath(szIniPath, sizeof(szIniPath), (char *)ODBC_INI);
+    std::ifstream ini(szIniPath);
+    auto const trim = [](std::string const &s) {
+        size_t const first{s.find_first_not_of(" \t\r\n")};
+        size_t const last{s.find_last_not_of(" \t\r\n")};
+        return (first == std::string::npos) ? std::string{}
+                                            : s.substr(first, last - first + 1);
+    };
+    std::string section;
+    std::string line;
+    while (std::getline(ini, line)) {
+        line = trim(line);
+        if (line.empty() || line[0] == ';' || line[0] == '#') {
+            continue;
+        }
+        if (line[0] == '[') {
+            size_t const end{line.find(']')};
+            section = trim(line.substr(1, (end == std::string::npos)
+                                              ? std::string::npos
+                                              : end - 1));
+            continue;
+        }
+        // [ODBC] holds the global settings; [ODBC Data Sources] lists DSNs.
+        if (_stricmp(section.c_str(), ODBC_SECTION_NAME) == 0 ||
+            _stricmp(section.c_str(), "ODBC Data Sources") == 0) {
+            continue;
+        }
+        size_t const eq{line.find('=')};
+        if (eq == std::string::npos) {
+            continue;
+        }
+        std::string const key{trim(line.substr(0, eq))};
+        std::string const value{trim(line.substr(eq + 1))};
+        if (_stricmp(key.c_str(), RS_LOG_LEVEL_OPTION_NAME) == 0) {
+            highest = (std::max)(highest, parseLogLevelValue(value.c_str()));
+        } else if (pAnyLogPath != nullptr && !value.empty() &&
+                   _stricmp(key.c_str(), RS_LOG_PATH_OPTION_NAME) == 0) {
+            *pAnyLogPath = 1;
+        }
+    }
+    return highest;
+#endif
+}
+
+/**
+ * @brief Records the current global log settings as the settings a failed
+ *        connect goes back to, and drops any kept pre-connect lines.
+ */
+void captureLogBaseline(void) {
+    std::lock_guard<std::mutex> guard(gLogConfigLock);
+    gConfirmedLogVars = *getGlobalLogVars();
+    gConfirmedLogChangeId = 0;
+    gLastLogChangeEnded = true;
+    gKeptCapturedLines.clear();
+}
+
+/**
+ * @brief Determines the log settings a connection asks for: its LogLevel and
+ *        LogPath. A setting the connection does not set keeps its current
+ *        value, so a connection without either leaves logging as it is,
+ *        including the logging another open connection set. The log file
+ *        name is LogPath, a separator and TRACE_FILE_NAME; for example,
+ *        LogPath=/tmp/a gives /tmp/a/redshift_odbc.log. A LogPath that makes
+ *        it longer than RS_MAX_TRACE_FILE_LEN - 1 characters counts as unset.
+ * @param pConnectProps Connection properties carrying the requested log config.
+ * @param pTarget In: the current settings. Out: the settings to use.
+ * @return 0 if pTarget changed, 1 otherwise.
+ */
+int resolveLogSettings(RS_CONNECT_PROPS_INFO const *pConnectProps,
+                       RS_LOG_VARS *pTarget) {
     int rc = 1;
-    if (pConnectProps->iLogLevel > -1 &&
-        getGlobalLogVars()->iTraceLevel != pConnectProps->iLogLevel) {
-        getGlobalLogVars()->iTraceLevel = pConnectProps->iLogLevel;
-        rc = 0;
+    int level = -1;
+    int haveTargetFile = 0;
+    char szTargetFile[RS_MAX_TRACE_FILE_LEN];
+
+    if (pConnectProps->szLogPath[0] != '\0') {
+        int n = snprintf(szTargetFile, RS_MAX_TRACE_FILE_LEN, "%s%s%s",
+                         pConnectProps->szLogPath, PATH_SEPARATOR,
+                         TRACE_FILE_NAME);
+        if (n > 0 && n < RS_MAX_TRACE_FILE_LEN) {
+            haveTargetFile = 1;
+        } else {
+            // Only the LogPath is ignored. The LogLevel below still applies.
+            RS_LOG_WARN("RSUTIL",
+                        "Ignoring LogPath, too long: maxLength=%d, length=%d",
+                        RS_MAX_TRACE_FILE_LEN - 1, n);
+        }
     }
 
-    if (pConnectProps->szLogPath[0] != '\0' &&
-        (strcmp(getGlobalLogVars()->szTraceFile, pConnectProps->szLogPath) !=
-         0)) {
-        snprintf(getGlobalLogVars()->szTraceFile,
-                 sizeof(getGlobalLogVars()->szTraceFile), "%s%s%s",
-                 pConnectProps->szLogPath, PATH_SEPARATOR, TRACE_FILE_NAME);
+    // iLogLevel is -1 (not set) or a level that parseLogLevelValue accepted.
+    if (pConnectProps->iLogLevel >= LOG_LEVEL_OFF) {
+        level = pConnectProps->iLogLevel;
+    }
+
+    if (level >= LOG_LEVEL_OFF && pTarget->iTraceLevel != level) {
+        pTarget->iTraceLevel = level;
+        rc = 0;
+    }
+    if (haveTargetFile && strcmp(pTarget->szTraceFile, szTargetFile) != 0) {
+        snprintf(pTarget->szTraceFile, RS_MAX_TRACE_FILE_LEN, "%s",
+                 szTargetFile);
         rc = 0;
     }
     return rc;
 }
 
-void initTraceFromConnectionString(RS_CONNECT_PROPS_INFO *pConnectProps) {
-    if (0 == readAndSetLogInfoFromConnectionString(pConnectProps)) {
-        // Anything useful? Then override
-        initTrace(true);
+/**
+ * @brief Makes target the process-wide settings, once its logger is in use.
+ *        Call with gLogConfigLock held.
+ * @param target The settings to use.
+ */
+static void useLogSettings(RS_LOG_VARS const &target) {
+    // Copy only the settings: fpTrace is the open trace file's handle.
+    RS_LOG_VARS *pLogVars = getGlobalLogVars();
+    pLogVars->iTraceLevel = target.iTraceLevel;
+    snprintf(pLogVars->szTraceFile, RS_MAX_TRACE_FILE_LEN, "%s",
+             target.szTraceFile);
+    pLogVars->isInitialized = 1;
+}
+
+/**
+ * @brief Gives a connect a new id and marks it as pending. Call with
+ *        gLogConfigLock held.
+ * @return The connect's change.
+ */
+static RS_LOG_CHANGE newLogChange() {
+    // Every connect that sets LogLevel or LogPath gets a new id, even when its
+    // settings are already in use, so the connect that applied them cannot
+    // undo them for this one.
+    // An id of 0 means "no change", so skip 0 when the counter wraps around.
+    if (++gLastLogChangeId == 0) {
+        ++gLastLogChangeId;
+    }
+    gLastLogChangeEnded = false;
+    return RS_LOG_CHANGE{gLastLogChangeId, *getGlobalLogVars()};
+}
+
+/**
+ * @brief Tells whether two log settings build the same logger.
+ * @param a The first settings.
+ * @param b The second settings.
+ * @return true if the level and the log file are the same.
+ */
+static bool sameLogSettings(RS_LOG_VARS const &a, RS_LOG_VARS const &b) {
+    return a.iTraceLevel == b.iTraceLevel &&
+           strcmp(a.szTraceFile, b.szTraceFile) == 0;
+}
+
+/**
+ * @brief Applies a connection's log settings to the process-wide logger. The
+ *        logger is rebuilt only when the settings differ from the ones in use,
+ *        and they change only if the rebuild works. The logger is built
+ *        without gLogConfigLock held, so a slow LogPath does not hold up other
+ *        connects; if another connect changes the settings meanwhile, this
+ *        connect applies its settings again over that connect's. The first
+ *        connect ends the capture started at driver load; its lines go first
+ *        into the new log. After a rebuild, the driver versions are logged
+ *        again, so the new log has them too.
+ * @param pConnectProps The connection's properties, read from the DSN and the
+ *        connection string.
+ * @return This connect's change; pass it to endLogChange when the connect
+ *         ends. Its id is 0 if the connect sets neither LogLevel nor LogPath,
+ *         or its settings could not be built, so the connect changes nothing.
+ */
+RS_LOG_CHANGE initTraceFromConnectionString(
+    RS_CONNECT_PROPS_INFO *pConnectProps) {
+    // The first connect ends the capture. Its lines go into the log of the
+    // first connect that swaps in a logger; a connect that changes nothing
+    // drops them.
+    std::vector<std::pair<int, std::string>> captured;
+    int capturedWrittenUpTo{LOG_LEVEL_OFF};
+    auto const endCapture = [&](std::shared_ptr<void> *pRelease) {
+        captured = endPreConnectCapture(&capturedWrittenUpTo, pRelease);
+    };
+    if (pConnectProps->iLogLevel < LOG_LEVEL_OFF &&
+        pConnectProps->szLogPath[0] == '\0') {
+        endCapture(nullptr);
+        std::lock_guard<std::mutex> guard(gLogConfigLock);
+        gKeptCapturedLines.clear();
+        return RS_LOG_CHANGE{};
+    }
+    for (;;) {
+        RS_LOG_VARS target{};
+        RS_LOG_VARS current{};
+        RS_LOG_CHANGE unchanged{};
+        {
+            std::lock_guard<std::mutex> guard(gLogConfigLock);
+            current = *getGlobalLogVars();
+            target = current;
+            if (0 != resolveLogSettings(pConnectProps, &target)) {
+                unchanged = newLogChange();
+                gKeptCapturedLines.clear();
+            }
+        }
+        if (unchanged.id != 0) {
+            endCapture(nullptr);
+            return unchanged;
+        }
+
+        std::shared_ptr<RsBuiltLogger> const built{buildLogger(target)};
+        if (built == nullptr) {
+            // Declared before the lock, so the loggers it holds are dropped
+            // after the lock is released.
+            std::shared_ptr<void> captureRelease;
+            std::lock_guard<std::mutex> guard(gLogConfigLock);
+            endCapture(&captureRelease);
+            if (!captured.empty()) {
+                gKeptCapturedLines = std::move(captured);
+                gKeptCapturedWrittenUpTo = capturedWrittenUpTo;
+            }
+            RS_LOG_WARN("RSUTIL",
+                        "Could not start logging with the new settings; "
+                        "keeping the current ones");
+            return RS_LOG_CHANGE{};
+        }
+        // Declared before the lock, so the loggers they hold are dropped
+        // after the lock is released.
+        std::shared_ptr<RsBuiltLogger> previous;
+        std::shared_ptr<void> captureRelease;
+        std::lock_guard<std::mutex> guard(gLogConfigLock);
+        if (!sameLogSettings(current, *getGlobalLogVars())) {
+            continue;
+        }
+        endCapture(&captureRelease);
+        if (captured.empty()) {
+            captured.swap(gKeptCapturedLines);
+            capturedWrittenUpTo = gKeptCapturedWrittenUpTo;
+        }
+        gKeptCapturedLines.clear();
+        // The lines logged before the first connect go first in its log.
+        // Lines the logger in use wrote to this same file are not repeated.
+        bool const sameFile{
+            strcmp(current.szTraceFile, target.szTraceFile) == 0};
+        int const wroteCaptured{queueCapturedLines(
+            built, captured, sameFile ? capturedWrittenUpTo : LOG_LEVEL_OFF)};
+        captured.clear();
+        previous = swapInLogger(built);
+        useLogSettings(target);
+        warnIfSensitiveLogLevelBestEffort(nullptr);
+        // Driver load logged the versions with the settings in use then, so
+        // they are not in this log yet, unless the lines from before the
+        // connect are.
+        if (wroteCaptured == 0) {
+            logAllRsodbcVersions();
+        }
+        return newLogChange();
+    }
+}
+
+/**
+ * @brief Makes target the settings in use, or turns logging off if its logger
+ *        cannot be built, unless a connect started meanwhile. The logger is
+ *        built without gLogConfigLock held.
+ * @param target The settings to go back to.
+ * @param decidedAt gLastLogChangeId when the caller decided to go back.
+ */
+static void goBackToLogSettings(RS_LOG_VARS const &target,
+                                uint64_t decidedAt) {
+    std::shared_ptr<RsBuiltLogger> const built{buildLogger(target)};
+    // Declared before the lock, so the previous logger is dropped after the
+    // lock is released.
+    std::shared_ptr<RsBuiltLogger> previous;
+    std::lock_guard<std::mutex> guard(gLogConfigLock);
+    // A connect that started while the logger was built decides the settings,
+    // and so does one that succeeded meanwhile.
+    if (gLastLogChangeId != decidedAt ||
+        !sameLogSettings(target, gConfirmedLogVars)) {
+        return;
+    }
+    if (built != nullptr) {
+        previous = swapInLogger(built);
+        useLogSettings(target);
+        warnIfSensitiveLogLevelBestEffort(nullptr);
+        return;
+    }
+    // Logging off needs no file, so it can always be built, and a failed
+    // connect's settings never stay in use.
+    RS_LOG_VARS off{target};
+    off.iTraceLevel = LOG_LEVEL_OFF;
+    std::shared_ptr<RsBuiltLogger> const offLogger{buildLogger(off)};
+    if (offLogger != nullptr) {
+        previous = swapInLogger(offLogger);
+        useLogSettings(off);
+        warnIfSensitiveLogLevelBestEffort(nullptr);
+    }
+    gConfirmedLogVars = *getGlobalLogVars();
+}
+
+/**
+ * @brief Ends a connect's log change.
+ *
+ *        A connect that succeeds makes its settings the ones a failed connect
+ *        goes back to, unless a connect that started later has already
+ *        succeeded. If a newer connect is still connecting, its settings stay
+ *        in use; otherwise the succeeded connect's settings are made active.
+ *        For example, A applies X and B applies Y; A succeeds, then B fails:
+ *        logging goes back to X.
+ *
+ *        A failed connect changes the settings in use only if it is the
+ *        newest connect: logging then goes back to the confirmed settings.
+ *        An older connect that fails cannot undo a newer connect's settings.
+ *        It does not throw, since it runs from scope guards.
+ * @param pChange The change initTraceFromConnectionString returned. nullptr
+ *        and an id of 0 do nothing.
+ * @param connected 1 if the connect succeeded, 0 if it failed or was
+ *        cancelled.
+ */
+void endLogChange(RS_LOG_CHANGE const *pChange, int connected) {
+    if (pChange == nullptr || pChange->id == 0) {
+        return;
+    }
+    try {
+        RS_LOG_VARS target{};
+        uint64_t decidedAt{0};
+        {
+            std::lock_guard<std::mutex> guard(gLogConfigLock);
+            bool const newest{pChange->id == gLastLogChangeId};
+            if (newest) {
+                gLastLogChangeEnded = true;
+            }
+            if (connected) {
+                if (pChange->id < gConfirmedLogChangeId) {
+                    return;
+                }
+                gConfirmedLogVars = newest ? *getGlobalLogVars() : pChange->settings;
+                gConfirmedLogChangeId = pChange->id;
+                if (newest || !gLastLogChangeEnded) {
+                    return;
+                }
+            } else if (!newest) {
+                return;
+            }
+            if (sameLogSettings(gConfirmedLogVars, *getGlobalLogVars())) {
+                return;
+            }
+            target = gConfirmedLogVars;
+            decidedAt = gLastLogChangeId;
+        }
+        goBackToLogSettings(target, decidedAt);
+    } catch (std::exception const &) {
+        // The logger in use stays; ending a connect must not end the process.
     }
 }
 
@@ -9497,6 +9905,7 @@ void readAndSetTraceInfo()
 
     // Set the trace level and file
     setTraceLevelAndFile(iTraceLevel, szTraceFile);
+    captureLogBaseline();
 }
 
 /*====================================================================================================================================================*/
@@ -14029,6 +14438,17 @@ void initODBC(HMODULE hModule)
     readAndSetTraceInfo();
     //Logger
     initTrace(false);
+    // A DSN can log more than the global settings, or to its own file, once
+    // the application connects. Keep what is logged until then for that
+    // connect's log; with no DSN LogLevel above the global one and no DSN
+    // LogPath, nothing is kept.
+    int anyDsnLogPath{0};
+    int const highestDsnLevel{highestDsnLogLevel(&anyDsnLogPath)};
+    int const globalLevel{getGlobalLogVars()->iTraceLevel};
+    if (globalLevel < highestDsnLevel ||
+        (globalLevel > LOG_LEVEL_OFF && anyDsnLogPath != 0)) {
+        startPreConnectCapture((std::max)(globalLevel, highestDsnLevel));
+    }
     initLibpq(NULL);
     logAllRsodbcVersions();
 }
