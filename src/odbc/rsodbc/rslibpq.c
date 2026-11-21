@@ -3277,13 +3277,14 @@ SQLRETURN setResultInStmt(SQLRETURN rc, RS_STMT_INFO *pStmt, PGresult *pgResult,
                 {
                     pResult->lRowsUpdated = (long)llRowsUpdated;
 
-                    // Return SQL_NO_DATA when DML command affects 0 rows
-                    if(llRowsUpdated == 0) {
+                    // 0-row DML: SQL_SUCCESS for ODBC 2.x, SQL_NO_DATA for ODBC 3.x.
+                    // Skipped if rc already holds an error from an earlier parameter set.
+                    if(llRowsUpdated == 0 && rc == SQL_SUCCESS) {
                         char *cmdTag = PQcmdStatus(pgResult);
                         if(cmdTag && (strncmp(cmdTag, "UPDATE", 6) == 0 ||
                                     strncmp(cmdTag, "INSERT", 6) == 0 ||
                                     strncmp(cmdTag, "DELETE", 6) == 0)) {
-                            rc = SQL_NO_DATA;
+                            rc = isODBC2Behavior(pStmt) ? SQL_SUCCESS : SQL_NO_DATA;
                         }
                     }
 
