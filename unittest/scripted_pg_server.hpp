@@ -31,6 +31,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "libpq-fe.h"
 
@@ -130,7 +131,9 @@ struct Script {
 // the first query with the script, then closes.
 class ScriptedServer {
 public:
-    explicit ScriptedServer(Script script) : m_script(std::move(script)) {
+    // "later" scripts serve the connections after the first, for reconnect tests.
+    explicit ScriptedServer(Script script, std::vector<Script> later = {})
+        : m_script(std::move(script)), m_later(std::move(later)) {
 #ifdef WIN32
         static const bool ready = []() {
             WSADATA data;
@@ -154,7 +157,14 @@ public:
             return;
         }
         m_port = ntohs(addr.sin_port);
-        m_thread = std::thread([this]() { serve(); });
+        m_thread = std::thread([this]() {
+            serve();
+            for (const Script &next : m_later) {
+                if (m_stop) break;
+                m_script = next;
+                serve();
+            }
+        });
     }
 
     ~ScriptedServer() {
@@ -266,6 +276,7 @@ private:
     }
 
     Script m_script;
+    std::vector<Script> m_later;
     Sock m_listener = kNoSock;
     int m_port = 0;
     std::atomic<bool> m_stop{false};
@@ -278,6 +289,7 @@ struct Outcome {
     int rows = -1;
     std::string firstValue;
     bool firstIsNull = false;    // PQgetisnull for row 0, column 0
+    std::string compression;     // PQcompression after the query; empty when none
     ConnStatusType connStatus = CONNECTION_OK;
     bool drained = false;        // PQgetResult returned NULL within a few calls
     double cpuSeconds = 0;
@@ -314,6 +326,10 @@ protected:
             auto wallStart = std::chrono::steady_clock::now();
             if (outputNbytes > 0) PQsetOutputNbytes(conn, outputNbytes);
             PGresult *res = PQexec(conn, "SELECT 1");
+            if (char *algorithms = PQcompression(conn)) {
+                result->compression = algorithms;
+                free(algorithms);
+            }
             result->cpuSeconds = static_cast<double>(std::clock() - cpuStart) / CLOCKS_PER_SEC;
             result->wallSeconds = std::chrono::duration<double>(
                                       std::chrono::steady_clock::now() - wallStart).count();

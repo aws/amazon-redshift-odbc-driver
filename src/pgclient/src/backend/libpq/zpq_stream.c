@@ -146,7 +146,26 @@ struct ZpqStream
 	bool		reading_set_compression;	/* utility marker indicating
 											 * partial SetCompressionMethod
 											 * read */
+	bool		failed;			/* the server sent a control message that
+								 * cannot be honored; every later read fails */
+	char		fail_reason[96];	/* why, for the error message */
 };
+
+static ssize_t zpq_fail(ZpqStream * zpq, const char *fmt,...)
+__attribute__((format(PG_PRINTF_ATTRIBUTE, 2, 3)));
+
+/* Remember why the stream failed and mark it failed; returns ZPQ_FATAL_ERROR. */
+static ssize_t
+zpq_fail(ZpqStream * zpq, const char *fmt,...)
+{
+	va_list		args;
+
+	va_start(args, fmt);
+	vsnprintf(zpq->fail_reason, sizeof(zpq->fail_reason), fmt, args);
+	va_end(args);
+	zpq->failed = true;
+	return ZPQ_FATAL_ERROR;
+}
 
 /*
  * Interpret Compression Ack after NFT failover
@@ -155,9 +174,15 @@ static void
 zpq_restart(ZpqStream * zpq)
 {
 	zs_decompressor_free(zpq->d_stream);
+	zpq->d_stream = NULL;
 	zpq->decompress_alg_idx = -1;
 	zs_compressor_free(zpq->c_stream);
+	zpq->c_stream = NULL;
 	zpq->compress_alg_idx = -1;
+	zpq->is_compressing = false;
+	zpq->is_decompressing = false;
+	zpq->rx_msg_bytes_left = 0;
+	zpq->reading_set_compression = false;
 }
 
 /*
@@ -261,7 +286,18 @@ zpq_create(zpq_compressor * compressors, size_t n_compressors, zpq_tx_func tx_fu
 	{
 		return NULL;
 	}
+
+	/* the bytes already read from the socket must fit the receive buffer */
+	if (rx_data_size > ZPQ_BUFFER_SIZE || (rx_data_size > 0 && rx_data == NULL))
+	{
+		return NULL;
+	}
+
 	zpq = (ZpqStream *) malloc(sizeof(ZpqStream));
+	if (zpq == NULL)
+	{
+		return NULL;
+	}
 
 	zpq->compressors = compressors;
 	zpq->n_compressors = n_compressors;
@@ -281,8 +317,10 @@ zpq_create(zpq_compressor * compressors, size_t n_compressors, zpq_tx_func tx_fu
 
 	zpq_buf_init(&zpq->rx_in);
 	zpq_buf_size_advance(&zpq->rx_in, rx_data_size);
-	Assert(rx_data_size < ZPQ_BUFFER_SIZE);
-	memcpy(zpq->rx_in.buf, rx_data, rx_data_size);
+	if (rx_data_size > 0)
+	{
+		memcpy(zpq->rx_in.buf, rx_data, rx_data_size);
+	}
 
 	zpq_buf_init(&zpq->tx_out);
 
@@ -290,6 +328,8 @@ zpq_create(zpq_compressor * compressors, size_t n_compressors, zpq_tx_func tx_fu
 	zpq->tx_func = tx_func;
 	zpq->arg = arg;
 	zpq->reading_set_compression = false;
+	zpq->failed = false;
+	zpq->fail_reason[0] = '\0';
 	zpq->c_stream = NULL;
 	zpq->d_stream = NULL;
 
@@ -612,7 +652,6 @@ zpq_read_compressed_message(ZpqStream * zpq, char *dst, size_t dst_len, size_t *
 	ssize_t		rc;
 	size_t		read_len = Min(zpq->rx_msg_bytes_left, zpq_buf_unread(&zpq->rx_in));
 
-	Assert(read_len == zpq->rx_msg_bytes_left);
 	rc = zs_read(zpq->d_stream, zpq_buf_pos(&zpq->rx_in), read_len, &rx_processed,
 				 dst, dst_len, dst_processed);
 
@@ -641,8 +680,9 @@ zpq_read_uncompressed(ZpqStream * zpq, char *dst, size_t dst_len)
 }
 
 /* Determine if should decompress the next message and
- * change the current decompression state */
-static inline void
+ * change the current decompression state.
+ * Returns 0 on success, or ZPQ_FATAL_ERROR if the server's header cannot be honored. */
+static inline ssize_t
 zpq_toggle_decompression(ZpqStream * zpq)
 {
 	uint32		msg_len;
@@ -653,7 +693,11 @@ zpq_toggle_decompression(ZpqStream * zpq)
 
 	if (zpq_is_set_compression_msg(msg_type))
 	{
-		Assert(msg_len == 5);
+		/* header, length and the one algorithm byte */
+		if (msg_len != 5)
+		{
+			return zpq_fail(zpq, "SetCompressionMethod length %u, expected 5", msg_len);
+		}
 		zpq->reading_set_compression = true;
 		/* set compression message header is no longer needed, just skip it */
 		zpq_buf_pos_advance(&zpq->rx_in, 5);
@@ -661,23 +705,47 @@ zpq_toggle_decompression(ZpqStream * zpq)
 	else if (zpq_is_compression_ack(msg_type))
 	{
 		/*
-		 * Got a failover signal from NFT.
+		 * Got a failover signal from NFT: the server's list of algorithms,
+		 * as a NUL-terminated string. The length is the server's, so it is
+		 * bounded, not trusted. zpq_read only gets here once the whole
+		 * message is buffered (see zpq_ack_missing).
 		 */
+		if (msg_len < 4 || msg_len > 4 + ZPQ_MAX_ACK_BODY_LEN)
+		{
+			return zpq_fail(zpq, "CompressionAck length %u, allowed 4 to %u", msg_len, 4 + ZPQ_MAX_ACK_BODY_LEN);
+		}
 		zpq_restart(zpq);
-		zpq_buf_pos_advance(&zpq->rx_in, msg_len + 1);
+		zpq_buf_pos_advance(&zpq->rx_in, (size_t) msg_len + 1);
 	}
 	else
 	{
-		zpq->is_decompressing = zpq_is_compressed_msg(msg_type);
-		zpq->rx_msg_bytes_left = msg_len + 1;
+		/* widen before adding one: a length of 0xffffffff must not wrap to 0 */
+		size_t		msg_bytes = (size_t) msg_len + 1;
 
-		if (zpq->is_decompressing)
+		if (zpq_is_compressed_msg(msg_type))
 		{
+			/* the 5 header bytes are skipped below, so they must exist */
+			if (msg_len < 4)
+			{
+				return zpq_fail(zpq, "CompressedData length %u, minimum 4", msg_len);
+			}
+			/* data compressed before any algorithm was chosen cannot be read */
+			if (zpq->d_stream == NULL)
+			{
+				return zpq_fail(zpq, "CompressedData before SetCompressionMethod");
+			}
+			zpq->is_decompressing = true;
 			/* compressed message header is no longer needed, just skip it */
 			zpq_buf_pos_advance(&zpq->rx_in, 5);
-			zpq->rx_msg_bytes_left -= 5;
+			msg_bytes -= 5;
 		}
+		else
+		{
+			zpq->is_decompressing = false;
+		}
+		zpq->rx_msg_bytes_left = msg_bytes;
 	}
+	return 0;
 }
 
 static inline ssize_t
@@ -695,18 +763,50 @@ zpq_process_switch(ZpqStream * zpq)
 	zpq_buf_pos_advance(&zpq->rx_in, 1);
 	zpq->reading_set_compression = false;
 
+	/* the index comes from the server; it must name one of our compressors */
+	if (algorithm_idx >= zpq->n_compressors)
+	{
+		return zpq_fail(zpq, "compression index %u, client offered %u", algorithm_idx, (unsigned int) zpq->n_compressors);
+	}
+
 	if (algorithm_idx != zpq->decompress_alg_idx)
 	{
 		zs_decompressor_free(zpq->d_stream);
 		zpq->d_stream = zs_create_decompressor(zpq->compressors[algorithm_idx].impl);
 		if (zpq->d_stream == NULL)
 		{
-			return ZPQ_FATAL_ERROR;
+			return zpq_fail(zpq, "cannot start compression algorithm %u", algorithm_idx);
 		}
 		zpq->decompress_alg_idx = algorithm_idx;
 	}
 
 	return 0;
+}
+
+/*
+ * Bytes still missing from the next message when it is a CompressionAck of
+ * acceptable length that has not fully arrived; otherwise 0. Nothing can be
+ * done with such an ack until the rest comes in.
+ */
+static size_t
+zpq_ack_missing(ZpqStream * zpq)
+{
+	uint32		msg_len;
+
+	/* only at a message boundary: is_decompressing stays set after a compressed message ends */
+	if (zpq->rx_msg_bytes_left > 0 || zpq->reading_set_compression ||
+		zpq_buf_unread(&zpq->rx_in) < 5 || !zpq_is_compression_ack(*zpq_buf_pos(&zpq->rx_in)))
+	{
+		return 0;
+	}
+	memcpy(&msg_len, zpq_buf_pos(&zpq->rx_in) + 1, 4);
+	msg_len = pg_ntoh32(msg_len);
+	/* a length that will be refused is not "incomplete": let the toggle refuse it */
+	if (msg_len > 4 + ZPQ_MAX_ACK_BODY_LEN || (size_t) msg_len + 1 <= zpq_buf_unread(&zpq->rx_in))
+	{
+		return 0;
+	}
+	return (size_t) msg_len + 1 - zpq_buf_unread(&zpq->rx_in);
 }
 
 ssize_t
@@ -716,10 +816,17 @@ zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock)
 	size_t		dst_processed = 0;
 	ssize_t		rc = 0;
 	bool 		skip_read = false; 		
+
+	if (zpq->failed)
+	{
+		return ZPQ_FATAL_ERROR;
+	}
+
 	/* Read until some data fetched */
 	while (dst_pos == 0)
 	{
 		zpq_buf_reuse(&zpq->rx_in);
+
 		if (!zpq_buffered_rx(zpq) || (zpq->is_decompressing && zpq_buf_unread(&zpq->rx_in) < zpq->rx_msg_bytes_left))
 		{
 			if (noblock)
@@ -739,7 +846,12 @@ zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock)
 			if( ( zpq_buf_left(&zpq->rx_in) <= MAX_DATA_TRUNK ) )
 			{
 				/* When buffer pointer is near the end, */
-				if( zpq_buf_unread(&zpq->rx_in) < (zpq->rx_msg_bytes_left+1)  ){
+				if (zpq_ack_missing(zpq) > 0)
+				{
+					/* an acknowledgement is split: read just what completes it */
+					rc = zpq->rx_func(zpq->arg, zpq_buf_size(&zpq->rx_in), Min(zpq_ack_missing(zpq), zpq_buf_left(&zpq->rx_in)));
+				}
+				else if( zpq_buf_unread(&zpq->rx_in) < (zpq->rx_msg_bytes_left+1)  ){
 					/* When there is NOT a complete message, read only that length to complete one message. */
 					/* Side effect: buffer pointer will be reset by zpq_buf_reuse(...) */
 					/* If buffer pointer is not reset, function will return ZS_BUFFER_ERROR when pointer reach the end.*/
@@ -788,7 +900,7 @@ zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock)
 			}
 
 			memcpy(&msg_len, zpq_buf_pos(&zpq->rx_in) + zpq->rx_msg_bytes_left + 1, 4);
-			zpq->rx_msg_bytes_left += pg_ntoh32(msg_len) + 1;
+			zpq->rx_msg_bytes_left += (size_t) pg_ntoh32(msg_len) + 1;
 		}
 
 
@@ -821,19 +933,64 @@ zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock)
 		}
 		else if (zpq->reading_set_compression)
 		{
-			zpq_process_switch(zpq);
+			rc = zpq_process_switch(zpq);
+			if (rc == ZPQ_FATAL_ERROR)
+			{
+				return rc;
+			}
 		}
-		else if (zpq_buf_unread(&zpq->rx_in) >= 5)
-			zpq_toggle_decompression(zpq);
+		else if (zpq_buf_unread(&zpq->rx_in) >= 5 && zpq_ack_missing(zpq) == 0)
+		{
+			rc = zpq_toggle_decompression(zpq);
+			if (rc == ZPQ_FATAL_ERROR)
+			{
+				return rc;
+			}
+		}
 	}
 	return dst_pos;
 }
 
+/*
+ * True when zpq_read can make progress without reading the socket. A
+ * message that has only partly arrived cannot, so it does not count:
+ * reporting it would make the caller skip its wait and spin.
+ */
 bool
 zpq_buffered_rx(ZpqStream * zpq)
 {
-	return zpq ? zpq_buf_unread(&zpq->rx_in) >= 5 || (zpq_buf_unread(&zpq->rx_in) > 0 && zpq->rx_msg_bytes_left > 0) ||
-		zs_buffered(zpq->d_stream) : 0;
+	size_t		unread;
+
+	if (zpq == NULL)
+	{
+		return false;
+	}
+	/* a failed stream returns its error without reading, whatever is buffered */
+	if (zpq->failed)
+	{
+		return false;
+	}
+	unread = zpq_buf_unread(&zpq->rx_in);
+	if (zs_buffered(zpq->d_stream))
+	{
+		return true;
+	}
+	if (zpq->is_decompressing && unread < zpq->rx_msg_bytes_left)
+	{
+		return false;
+	}
+	if (zpq_ack_missing(zpq) > 0)
+	{
+		return false;
+	}
+	return unread >= 5 || (unread > 0 && zpq->rx_msg_bytes_left > 0);
+}
+
+/* Why the last read returned ZPQ_FATAL_ERROR, for the caller's message. */
+const char *
+zpq_failure_reason(ZpqStream * zpq)
+{
+	return (zpq && zpq->failed) ? zpq->fail_reason : "";
 }
 
 bool
@@ -856,6 +1013,8 @@ zpq_free(ZpqStream * zpq)
 		{
 			zs_decompressor_free(zpq->d_stream);
 		}
+		/* zpq_create took ownership of the array when it succeeded */
+		free(zpq->compressors);
 		free(zpq);
 	}
 }

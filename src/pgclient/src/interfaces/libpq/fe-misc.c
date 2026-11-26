@@ -555,6 +555,52 @@ pqPutMsgEnd(PGconn *conn)
 	return 0;
 }
 
+/*
+ * pqReleaseZpq: drop the compression stream. Used when the connection is
+ * dropped or reconnected: the stream belongs to the old socket, and its
+ * buffered bytes and failure state must not carry over to a new one.
+ */
+void
+pqReleaseZpq(PGconn *conn)
+{
+	if (conn->zpqStream)
+	{
+		zpq_free(conn->zpqStream);
+		conn->zpqStream = NULL;
+	}
+}
+
+/*
+ * pqZpqReadFailed: if "nread" is an error code from the compression layer,
+ * set conn->errorMessage and return true. The stream cannot be used after
+ * any of them, so the caller must drop the connection.
+ */
+bool
+pqZpqReadFailed(PGconn *conn, ssize_t nread)
+{
+	if (nread == ZS_DECOMPRESS_ERROR)
+	{
+		printfPQExpBuffer(&conn->errorMessage,
+						  libpq_gettext("decompress error: %s\n"),
+						  zpq_decompress_error(conn->zpqStream));
+		return true;
+	}
+	if (nread == ZS_BUFFER_ERROR)
+	{
+		printfPQExpBuffer(&conn->errorMessage,
+						  libpq_gettext("decompress error: client-server buffer configration mismatch\n"));
+		return true;
+	}
+	if (nread == ZPQ_FATAL_ERROR)
+	{
+		printfPQExpBuffer(&conn->errorMessage,
+						  libpq_gettext("invalid compression control message from server: %s\n"),
+						  zpq_failure_reason(conn->zpqStream));
+		return true;
+	}
+	return false;
+}
+
 /* ----------
  * pqReadData: read more data, if any is available
  * Possible return values:
@@ -622,18 +668,23 @@ retry3:
 
 	if (nread < 0)
 	{
-		if (nread == ZS_DECOMPRESS_ERROR)
+		/*
+		 * The compression stream is unusable after these: drop the
+		 * connection. Complete messages already in inBuffer stay; the parser
+		 * delivers them before the failure is reported. If this call already
+		 * read data (the long-message loop below), report that data first:
+		 * returning -1 now would make the caller fail a result it has fully
+		 * received. The next call finds the socket closed and keeps the
+		 * reason set here.
+		 */
+		if (pqZpqReadFailed(conn, nread))
 		{
-			printfPQExpBuffer(&conn->errorMessage,
-							  libpq_gettext("decompress error: %s\n"),
-							  zpq_decompress_error(conn->zpqStream));
-			return -1;
-		}
-		if (nread == ZS_BUFFER_ERROR)
-		{
-			printfPQExpBuffer(&conn->errorMessage,
-							  libpq_gettext("decompress error: client-server buffer configration mismatch\n"));
-			return -1;
+			if (someread)
+			{
+				pqDropConnection(conn);
+				return 1;
+			}
+			goto definitelyFailed;
 		}
 		if (SOCK_ERRNO == EINTR)
 			goto retry3;
@@ -728,19 +779,13 @@ retry4:
 
 	if (nread < 0)
 	{
-		if (nread == ZS_DECOMPRESS_ERROR)
-		{
-			printfPQExpBuffer(&conn->errorMessage,
-							  libpq_gettext("decompress error: %s\n"),
-							  zpq_decompress_error(conn->zpqStream));
-			return -1;
-		}
-		if (nread == ZS_BUFFER_ERROR)
-		{
-			printfPQExpBuffer(&conn->errorMessage,
-							  libpq_gettext("decompress error: client-server buffer configration mismatch\n"));
-			return -1;
-		}
+		/*
+		 * The compression stream is unusable after these: drop the
+		 * connection. Complete messages already in inBuffer stay; the parser
+		 * delivers them before the failure is reported.
+		 */
+		if (pqZpqReadFailed(conn, nread))
+			goto definitelyFailed;
 		if (SOCK_ERRNO == EINTR)
 			goto retry4;
 		/* Some systems return EAGAIN/EWOULDBLOCK for no data */
@@ -772,12 +817,25 @@ retry4:
 	 * has been set already.
 	 */
 definitelyFailed:
+	pqDropConnection(conn);
+
+	return -1;
+}
+
+/*
+ * pqDropConnection: mark the connection lost, close the socket and release
+ * the compression stream. Every path that drops a live connection after a
+ * read or protocol failure uses this, so none of them can leave a stream
+ * attached to a closed socket. errorMessage is left as the caller set it.
+ */
+void
+pqDropConnection(PGconn *conn)
+{
 	conn->status = CONNECTION_BAD;		/* No more connection to backend */
 	pqsecure_close(conn);
 	closesocket(conn->sock);
 	conn->sock = -1;
-
-	return -1;
+	pqReleaseZpq(conn);
 }
 
 /*

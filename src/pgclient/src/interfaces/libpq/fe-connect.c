@@ -2188,6 +2188,9 @@ keep_going:
 			{
 				RS_LOG_TRACE("FECNN", "CONNECTION_NEEDED");
 				int rc;
+
+				/* a stream left by an earlier attempt belongs to its socket */
+				pqReleaseZpq(conn);
 				/*
 				 * Try to initiate a connection to one of the addresses
 				 * returned by pg_getaddrinfo_all().  conn->addr_cur is the
@@ -2812,6 +2815,18 @@ keep_going:
 					goto error_return;
 				}
 
+				/*
+				 * A compression setting names a few algorithms. Refuse a long
+				 * one here, before the input buffer is grown to hold it.
+				 */
+				if (beresp == 'z' && (msgLength < 5 || msgLength > 4 + ZPQ_MAX_ACK_BODY_LEN))
+				{
+					appendPQExpBuffer(&conn->errorMessage,
+									  libpq_gettext("server returned an invalid compression setting length: %d\n"),
+									  msgLength);
+					goto error_return;
+				}
+
 				if (beresp == 'E' && (msgLength < 8 || msgLength > 30000))
 				{
 					/* Handle error from a pre-3.0 server */
@@ -2929,9 +2944,30 @@ keep_going:
 				{
 					zpq_compressor *compressors;
 					size_t		n_compressors;
-					char	   *resp = (char*)malloc(msgLength);
+					char	   *resp;
+
+					/*
+					 * The list names a few algorithms. Bound the length the
+					 * server sent, and keep room for a terminating NUL: the
+					 * parser below reads the buffer as a C string.
+					 */
+					if (msgLength < 1 || msgLength > ZPQ_MAX_ACK_BODY_LEN)
+					{
+						appendPQExpBuffer(&conn->errorMessage,
+										  libpq_gettext("server returned an invalid compression setting length: %d\n"),
+										  msgLength);
+						goto error_return;
+					}
+					resp = (char*)malloc((size_t) msgLength + 1);
+					if (resp == NULL)
+					{
+						appendPQExpBuffer(&conn->errorMessage,
+										  libpq_gettext("out of memory\n"));
+						goto error_return;
+					}
 
 					pqGetnchar(resp, msgLength, conn);
+					resp[msgLength] = '\0';
 
 					if (!zpq_deserialize_compressors(resp, &compressors, &n_compressors))
 					{
@@ -2951,9 +2987,13 @@ keep_going:
 					 * TODO(xformmm): Add some indication to user here.
 					 */
 
-					if (n_compressors != 0)
+					if (n_compressors == 0)
 					{
-						Assert(!conn->zpqStream);
+						free(compressors);
+					}
+					else
+					{
+						pqReleaseZpq(conn);	/* a stream from an earlier attempt, if any */
 						conn->zpqStream = zpq_create(compressors, n_compressors,
 													(zpq_tx_func) pqsecure_write, (zpq_rx_func) pqsecure_read,
 													conn,
@@ -3590,6 +3630,9 @@ closePGconn(PGconn *conn)
 {
 	PGnotify   *notify;
 	pgParameterStatus *pstatus;
+
+	/* the compression stream belongs to the socket being closed */
+	pqReleaseZpq(conn);
 
 	/*
 	 * Note that the protocol doesn't allow us to send Terminate messages

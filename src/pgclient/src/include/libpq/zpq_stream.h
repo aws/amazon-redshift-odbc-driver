@@ -13,7 +13,16 @@ extern "C" {
 
 #define ZPQ_DEFAULT_COMPRESSION_LEVEL (1)
 #define ZPQ_INCOMPLETE_HEADER (-6)
-#define ZPQ_FATAL_ERROR (-7)
+/* distinct from every ZS_* code in z_stream.h, so a caller can tell them apart */
+#define ZPQ_FATAL_ERROR (-9)
+
+/*
+ * Largest list of algorithm names the client accepts from the server, in
+ * bytes, not counting the 4-byte length word. Used for the compression
+ * setting at connection start and for a CompressionAck mid-stream, so both
+ * paths accept the same lists.
+ */
+#define ZPQ_MAX_ACK_BODY_LEN 1024
 struct ZpqStream;
 typedef struct ZpqStream ZpqStream;
 
@@ -36,6 +45,11 @@ typedef struct zpq_compressor
  * arg: context passed to the function
  * rx_data: received data (compressed data already fetched from input stream)
  * rx_data_size: size of data fetched from input stream
+ *
+ * Returns NULL when the stream cannot be created: no compressors, more
+ * rx_data than the receive buffer holds, or out of memory. The caller then
+ * still owns "compressors". On success the stream owns "compressors"
+ * (allocated with malloc) and zpq_free releases it.
  */
 ZpqStream * zpq_create(zpq_compressor * compressors, size_t n_compressors, zpq_tx_func tx_func, zpq_rx_func rx_func, void *arg, char *rx_data, size_t rx_data_size);
 
@@ -50,7 +64,9 @@ ssize_t zpq_write(ZpqStream * zpq, void const *src, size_t src_size, size_t *src
 /*
  * Read up to "dst_size" raw (decompressed) bytes.
  * Returns number of decompressed bytes or error code.
- * Error code is either ZPQ_DECOMPRESS_ERROR or error code returned by the rx function.
+ * Error code is ZS_DECOMPRESS_ERROR, ZS_BUFFER_ERROR, ZPQ_FATAL_ERROR (the server sent
+ * a control message that cannot be honored; zpq_failure_reason says which, and every later
+ * read returns it again) or the error code returned by the rx function.
  */
 ssize_t zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock);
 
@@ -58,6 +74,11 @@ ssize_t zpq_read(ZpqStream * zpq, void *dst, size_t dst_size, bool noblock);
  * Return true if non-flushed data left in internal rx decompression buffer.
  */
 bool zpq_buffered_rx(ZpqStream * zpq);
+
+/*
+ * Text describing why zpq_read returned ZPQ_FATAL_ERROR, or "" if it has not.
+ */
+const char *zpq_failure_reason(ZpqStream * zpq);
 
 /*
  * Return true if non-flushed data left in internal tx compression buffer.

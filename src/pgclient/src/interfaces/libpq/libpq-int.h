@@ -670,6 +670,9 @@ extern int pqWaitTimed(int forRead, int forWrite, PGconn *conn,
 extern int	pqReadReady(PGconn *conn);
 extern int	pqWriteReady(PGconn *conn);
 extern int	pqReadPending(PGconn *conn);
+extern bool	pqZpqReadFailed(PGconn *conn, ssize_t nread);
+extern void	pqReleaseZpq(PGconn *conn);
+extern void	pqDropConnection(PGconn *conn);
 
 /* === in fe-secure.c === */
 

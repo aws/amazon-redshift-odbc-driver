@@ -262,6 +262,11 @@ EXPORTS
 	zpq_parse_compression_setting
 	pq_win_check_chain_revocation
 	pq_load_sslcrl_crls
+	zpq_create
+	zpq_read
+	zpq_free
+	zpq_buffered_rx
+	zpq_failure_reason
 	makeNullTerminatedStr
 	makeNullTerminateIntVal
 	getRsVal
@@ -475,9 +480,14 @@ EXPORTS
 	releaseCscStatementContext
 	setEndOfStreamingCursorQuery
 	PQexec
+	PQreset
+	PQcompression
 	PQsetOutputNbytes
 	PQgetResult
 	PQresultErrorMessage
+	ZSTD_compress
+	ZSTD_compressBound
+	ZSTD_isError
 
 	; === TLS policy test exports (tls_policy_test.cpp) ===
 	; getDriverPath(): C linkage, undecorated. rsfake::BuiltInRootExtension uses it to find the built-in root.crt.

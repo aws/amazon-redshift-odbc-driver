@@ -296,7 +296,16 @@ zstd_create_compressor(int level)
 	size_t		rc;
 	ZS_ZSTD_CStream *c_stream = (ZS_ZSTD_CStream *) malloc(sizeof(ZS_ZSTD_CStream));
 
+	if (c_stream == NULL)
+	{
+		return NULL;
+	}
 	c_stream->stream = ZSTD_createCStream();
+	if (c_stream->stream == NULL)
+	{
+		free(c_stream);
+		return NULL;
+	}
 	rc = ZSTD_initCStream(c_stream->stream, level);
 	if (ZSTD_isError(rc))
 	{
@@ -317,7 +326,16 @@ zstd_create_decompressor()
 	size_t		rc;
 	ZS_ZSTD_DStream *d_stream = (ZS_ZSTD_DStream *) malloc(sizeof(ZS_ZSTD_DStream));
 
+	if (d_stream == NULL)
+	{
+		return NULL;
+	}
 	d_stream->stream = ZSTD_createDStream();
+	if (d_stream->stream == NULL)
+	{
+		free(d_stream);
+		return NULL;
+	}
 	rc = ZSTD_initDStream(d_stream->stream);
 	if (ZSTD_isError(rc))
 	{
@@ -555,6 +573,11 @@ zs_create_compressor(unsigned int c_alg_impl, int c_level)
 {
 	ZStream    *zs = (ZStream *) malloc(sizeof(ZStream));
 
+	if (zs == NULL)
+	{
+		return NULL;
+	}
+
 	zs->not_flushed = false;
 
 	if (zs_init_compressor(zs, c_alg_impl, c_level))
@@ -570,6 +593,11 @@ ZStream *
 zs_create_decompressor(unsigned int d_alg_impl)
 {
 	ZStream    *zs = (ZStream *) malloc(sizeof(ZStream));
+
+	if (zs == NULL)
+	{
+		return NULL;
+	}
 
 	zs->not_flushed = false;
 
