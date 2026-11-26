@@ -72,7 +72,18 @@ target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/pg
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/pgclient/src/include)
 target_compile_definitions_rsodbc(${EXECUTABLE_NAME})
 include_and_link_odbc(${EXECUTABLE_NAME})
-add_test(NAME ${TEST_NAME} COMMAND "${EXECUTABLE_NAME}")
+# The client-side-cursor thread tests run in a process of their own: a crash from
+# a lifecycle race in that thread must not take every other test down with it.
+set(CSC_THREAD_TESTS "OdbcDataRowTest.*AfterCursorThreadStarted*:OdbcDataRowTest.*AfterTheCursorThreadStarted*")
+add_test(NAME ${TEST_NAME} COMMAND "${EXECUTABLE_NAME}" "--gtest_filter=-${CSC_THREAD_TESTS}")
+add_test(NAME ${TEST_NAME}_csc_thread COMMAND "${EXECUTABLE_NAME}" "--gtest_filter=${CSC_THREAD_TESTS}")
+if(UNIX AND NOT APPLE)
+    # Make a read of freed memory show up as a failure in a normal run. glibc
+    # fills freed memory with this byte (165 is 0xA5), so a stale pointer reads
+    # garbage and the test fails. Any non-zero value would do.
+    set_tests_properties(${TEST_NAME} ${TEST_NAME}_csc_thread PROPERTIES
+        ENVIRONMENT "MALLOC_PERTURB_=165")
+endif()
 
 post_build_copy_dependency_files(${EXECUTABLE_NAME} ${CMAKE_CURRENT_BINARY_DIR})
 

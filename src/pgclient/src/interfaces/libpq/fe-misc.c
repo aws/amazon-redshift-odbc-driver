@@ -74,6 +74,8 @@ static int	pqPutMsgBytes(const void *buf, size_t len, PGconn *conn);
 static int	pqSendSome(PGconn *conn, int len);
 static int pqSocketCheck(PGconn *conn, int forRead, int forWrite,
 			  time_t end_time);
+static int	pqCompleteMessageBuffered(PGconn *conn);
+static void pqNoteSocketClosed(PGconn *conn, const char *message);
 static int	pqSocketPoll(int sock, int forRead, int forWrite, time_t end_time);
 
 /*
@@ -572,8 +574,7 @@ pqReadData(PGconn *conn)
 
 	if (conn->sock < 0)
 	{
-		printfPQExpBuffer(&conn->errorMessage,
-						  libpq_gettext("connection not open\n"));
+		pqNoteSocketClosed(conn, libpq_gettext("connection not open\n"));
 		return -1;
 	}
 
@@ -797,8 +798,7 @@ pqSendSome(PGconn *conn, int len)
 
 	if (conn->sock < 0)
 	{
-		printfPQExpBuffer(&conn->errorMessage,
-						  libpq_gettext("connection not open\n"));
+		pqNoteSocketClosed(conn, libpq_gettext("connection not open\n"));
 		return -1;
 	}
 
@@ -925,10 +925,25 @@ pqFlush(PGconn *conn)
 
 
 /*
+ * pqNoteSocketClosed: report a closed socket, keeping an earlier reason.
+ *
+ * The parser can drop the connection and record why (for example a malformed
+ * DataRow) before a read or write loop finds the socket closed. Keep that
+ * reason; only a connection with no recorded reason gets the generic text.
+ */
+static void
+pqNoteSocketClosed(PGconn *conn, const char *message)
+{
+	if (conn->errorMessage.len == 0)
+		printfPQExpBuffer(&conn->errorMessage, "%s", message);
+}
+
+/*
  * pqWait: wait until we can read or write the connection socket
  *
- * JAB: If SSL enabled and used and forRead, buffered bytes short-circuit the
- * call to select().
+ * For a read, the wait is skipped only when a whole message is buffered and
+ * the parser stopped between messages (see below). Bytes the SSL library or
+ * the compression stream already hold are checked in pqSocketCheck.
  *
  * We also stop waiting and return if the kernel flags an exception condition
  * on the socket.  The actual error condition will be detected and reported
@@ -937,9 +952,56 @@ pqFlush(PGconn *conn)
 int
 pqWait(int forRead, int forWrite, PGconn *conn)
 {
-	if (forRead && conn->inCursor < conn->inEnd)
+	/*
+	 * The parser can stop with complete messages still buffered (for example
+	 * when PQsetOutputNbytes limits a result), and the server has nothing
+	 * more to send until they are read. Two things must hold before the wait
+	 * is skipped:
+	 *
+	 * - the parser stopped between messages (inCursor == inStart). It moves
+	 *   inStart past each message it finishes, so one that stopped inside a
+	 *   message has inCursor past the header. That one is waiting for bytes
+	 *   that are not there yet, even when the length in the header says the
+	 *   message is whole (a ReadyForQuery with no body, a CommandComplete
+	 *   with no NUL, a RowDescription with fewer fields than it counts):
+	 *   polling would only spin.
+	 * - the next message is whole. A partly received one needs the socket,
+	 *   and waiting on it is what keeps the caller from polling.
+	 */
+	if (forRead && conn->inCursor == conn->inStart && pqCompleteMessageBuffered(conn))
 		return 0;
 	return pqWaitTimed(forRead, forWrite, conn, (time_t) -1);
+}
+
+/*
+ * pqCompleteMessageBuffered: true if inBuffer holds a whole protocol 3
+ * message starting at inStart.
+ */
+static int
+pqCompleteMessageBuffered(PGconn *conn)
+{
+	const unsigned char *p;
+	size_t		avail;
+	uint32		len;
+
+	if (PG_PROTOCOL_MAJOR(conn->pversion) < 3 || conn->inEnd <= conn->inStart)
+		return 0;
+	avail = (size_t) (conn->inEnd - conn->inStart);
+	if (avail < PQ_MSG_HEADER_LEN)
+		return 0;
+
+	/* the length follows the type byte, big-endian, as pqGetInt reads it */
+	p = (const unsigned char *) conn->inBuffer + conn->inStart + PQ_MSG_TYPE_LEN;
+	len = ((uint32) p[0] << 24) | ((uint32) p[1] << 16) | ((uint32) p[2] << 8) | p[3];
+
+	/*
+	 * The length counts itself and the body but not the type byte, so the
+	 * message takes len + PQ_MSG_TYPE_LEN bytes. Compare against what is
+	 * available minus the type byte, not len + 1 against avail: on a 32-bit
+	 * size_t, len + 1 wraps to 0 for 0xFFFFFFFF and the message would count as
+	 * whole.
+	 */
+	return len >= PQ_INT32_LEN && (size_t) len <= avail - PQ_MSG_TYPE_LEN;
 }
 
 /*
@@ -1017,20 +1079,20 @@ pqSocketCheck(PGconn *conn, int forRead, int forWrite, time_t end_time)
 		return -1;
 	if (conn->sock < 0)
 	{
-		printfPQExpBuffer(&conn->errorMessage,
-						  libpq_gettext("socket not open\n"));
+		pqNoteSocketClosed(conn, libpq_gettext("socket not open\n"));
 		return -1;
 	}
 
-#ifdef USE_SSL
-	/* Check for SSL library buffering read bytes */
-	/* If compression is enabled, pgReadPending validation is required. */
-	if (forRead && ( !conn->zpqStream ? (conn->ssl && SSL_pending(conn->ssl) > 0) : (pqReadPending(conn) > 0) ) )
+	/*
+	 * Check for bytes already read from the socket: held by the compression
+	 * stream, or decrypted inside the SSL library. poll() cannot see either,
+	 * so waiting on the socket now could sleep with a message ready to read.
+	 */
+	if (forRead && pqReadPending(conn) > 0)
 	{
 		/* short-circuit the select */
 		return 1;
 	}
-#endif
 
 	/* We will retry as long as we get EINTR */
 	do
@@ -1065,6 +1127,14 @@ pqReadPending(PGconn *conn)
 		/* short-circuit the select */
 		return 1;
 	}
+
+#ifdef USE_SSL
+	/* check for bytes the SSL library has decrypted but we have not read */
+	if (conn->ssl && SSL_pending(conn->ssl) > 0)
+	{
+		return 1;
+	}
+#endif
 
 	return 0;
 }
