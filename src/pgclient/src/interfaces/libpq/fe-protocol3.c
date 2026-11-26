@@ -53,7 +53,6 @@ static int	getParamDescriptions(PGconn *conn);
 static int	getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup,int iStreamingCursorRows, int sharedResult);
 static int	badDataRow(PGconn *conn, int msgLength, const char *what, int sharedResult);
 static void dropConnectionAfterBadRow(PGconn *conn);
-static void closeConnection(PGconn *conn);
 static int  skipAnotherTuple(PGconn *conn, int msgLength);
 static int  addAnotherTuple(PGconn *conn, int msgLength, PGresAttValue *tup, int iStreamingCursorRows);
 static int	getParameterStatus(PGconn *conn);
@@ -137,6 +136,23 @@ void _pqParseInput3(void *_pCscStatementContext,int *piStop)
 			if (rc > 0)
 			{
 				conn->inEnd += rc;
+			}
+			else if (rc == ZPQ_FATAL_ERROR && pqZpqReadFailed(conn, rc))
+			{
+				/*
+				 * The server sent a control message the stream cannot honor:
+				 * the connection is lost, like a closed socket. Only that error
+				 * is fatal here. This read decodes into whatever room is left in
+				 * inBuffer, so a decode error can mean "does not fit yet";
+				 * pqReadData retries with room and reports a real one.
+				 *
+				 * Messages the stream decoded before the failure are complete
+				 * and already in inBuffer. Keep them and the current result, and
+				 * go on parsing: a statement the server finished is still
+				 * delivered, and an unfinished one fails in the wait loop's
+				 * socket-error path with the reason kept in errorMessage.
+				 */
+				pqDropConnection(conn);
 			}
 		}
 		/*
@@ -858,20 +874,7 @@ handleSyncLoss(PGconn *conn, char id, int msgLength)
 	pqSaveErrorResult(conn);
 	conn->asyncStatus = PGASYNC_READY;	/* drop out of GetResult wait loop */
 
-	closeConnection(conn);
-}
-
-/*
- * closeConnection: close the socket and mark the connection bad, after a
- * message that the client cannot recover from.
- */
-static void
-closeConnection(PGconn *conn)
-{
-	pqsecure_close(conn);
-	closesocket(conn->sock);
-	conn->sock = -1;
-	conn->status = CONNECTION_BAD;		/* No more connection to backend */
+	pqDropConnection(conn);
 }
 
 /*
@@ -1129,7 +1132,7 @@ failure:
 static void
 dropConnectionAfterBadRow(PGconn *conn)
 {
-	closeConnection(conn);
+	pqDropConnection(conn);
 	conn->inStart = conn->inCursor = conn->inEnd = 0;	/* drop unread input */
 }
 
