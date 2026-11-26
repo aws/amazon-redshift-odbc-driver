@@ -50,7 +50,10 @@
 static void handleSyncLoss(PGconn *conn, char id, int msgLength);
 static int	getRowDescriptions(PGconn *conn);
 static int	getParamDescriptions(PGconn *conn);
-static int	getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup,int iStreamingCursorRows);
+static int	getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup,int iStreamingCursorRows, int sharedResult);
+static int	badDataRow(PGconn *conn, int msgLength, const char *what, int sharedResult);
+static void dropConnectionAfterBadRow(PGconn *conn);
+static void closeConnection(PGconn *conn);
 static int  skipAnotherTuple(PGconn *conn, int msgLength);
 static int  addAnotherTuple(PGconn *conn, int msgLength, PGresAttValue *tup, int iStreamingCursorRows);
 static int	getParameterStatus(PGconn *conn);
@@ -93,6 +96,7 @@ void _pqParseInput3(void *_pCscStatementContext,int *piStop)
 	int			msgLength;
 	int			avail;
 	int			go_return = 0;
+	int			sharedResult;	/* the result is also held by the cursor layer or the application */
     PGconn *conn = pCscStatementContext->m_pgConn;
     MessageLoopState *pMessageLoopState = pCscStatementContext->m_pMessageLoopState;
     ClientSideCursorResult *pCscResult = (pMessageLoopState) ? pMessageLoopState->m_cscResult : NULL;
@@ -102,6 +106,9 @@ void _pqParseInput3(void *_pCscStatementContext,int *piStop)
 	int iStreamingCursorRows = (iStreamingCursorMode) 
 									? pCscStatementContext->m_StreamingCursorInfo.m_streamingCursorRows
 									: 0;
+
+	/* with a client-side or streaming cursor, other code holds the current PGresult */
+	sharedResult = (pMessageLoopState != NULL) || iStreamingCursorMode;
     
 
 	/*
@@ -393,8 +400,9 @@ void _pqParseInput3(void *_pCscStatementContext,int *piStop)
 						if (!conn->result)
 							return;
 					}
-					else
+					else if (conn->result->resultStatus != PGRES_FATAL_ERROR)
 					{
+						/* a refused row left an error result: do not relabel it */
 						conn->result->resultStatus = PGRES_PORTAL_SUSPENDED;
 					}
 					conn->asyncStatus = PGASYNC_READY;
@@ -612,8 +620,17 @@ void _pqParseInput3(void *_pCscStatementContext,int *piStop)
                             }
 
 						    /* Read another tuple of a normal query response */
-                            if (getAnotherTuple(conn, msgLength,(pCscResult) ? &tuple : NULL, iStreamingCursorRows))
+                            if (getAnotherTuple(conn, msgLength,(pCscResult) ? &tuple : NULL, iStreamingCursorRows, sharedResult))
 							    return;
+
+                            /*
+                             * A refused row replaced the result with an error
+                             * result and skipped the whole message. Do not
+                             * count or store it, or restore saved result state
+                             * into the replacement.
+                             */
+                            if (conn->result == NULL || conn->result->resultStatus != PGRES_TUPLES_OK)
+                                break;
                         }
                         else
                         {
@@ -841,6 +858,16 @@ handleSyncLoss(PGconn *conn, char id, int msgLength)
 	pqSaveErrorResult(conn);
 	conn->asyncStatus = PGASYNC_READY;	/* drop out of GetResult wait loop */
 
+	closeConnection(conn);
+}
+
+/*
+ * closeConnection: close the socket and mark the connection bad, after a
+ * message that the client cannot recover from.
+ */
+static void
+closeConnection(PGconn *conn)
+{
 	pqsecure_close(conn);
 	closesocket(conn->sock);
 	conn->sock = -1;
@@ -1093,6 +1120,63 @@ failure:
 }
 
 /*
+ * Drop the connection after a bad DataRow while the cursor layer or the
+ * application also holds the current result. The caller has set
+ * conn->errorMessage. The result is not freed or replaced here: the dropped
+ * socket makes the read loops report the failure through their existing
+ * socket-error path.
+ */
+static void
+dropConnectionAfterBadRow(PGconn *conn)
+{
+	closeConnection(conn);
+	conn->inStart = conn->inCursor = conn->inEnd = 0;	/* drop unread input */
+}
+
+/*
+ * A DataRow whose lengths do not fit in the message is refused like one with
+ * the wrong field count: the statement ends in an error result, the whole
+ * message is skipped, and the connection stays usable because the message
+ * length still frames the stream. The caller must not store the row. As in
+ * upstream libpq, the error result stays in place and later DataRows are
+ * skipped until the server ends the query, so PQexec returns the error and
+ * not the CommandComplete that follows it.
+ *
+ * When the cursor layer or the application also holds the current result
+ * (sharedResult), freeing it here would leave them a dangling pointer, so the
+ * row is treated as a lost connection instead: the error is reported through
+ * the read loops' socket-error path, and EOF makes the caller return. Every
+ * statement the ODBC driver runs has a MessageLoopState, so through the
+ * driver a refused row always takes this path and drops the connection; the
+ * connection stays usable only for plain libpq callers.
+ *
+ * On the streaming-cursor path the read loop then still replaces the result
+ * through pqSaveErrorResult, which frees it. That is safe only because the
+ * holder expects it: rsresult.cpp checks the read error and
+ * pqIsConnectionResultReplaced, and then neither uses nor frees its pointer.
+ * The client-side cursor holder has no such check; it is protected by
+ * _pqGetResultLoopOnThread, which detaches a result already handed to the
+ * application (rowsInMemReturned) instead of freeing it.
+ */
+static int
+badDataRow(PGconn *conn, int msgLength, const char *what, int sharedResult)
+{
+	printfPQExpBuffer(&conn->errorMessage,
+					  libpq_gettext("malformed \"D\" message from server: %s\n"),
+					  what);
+	conn->curTuple = NULL;
+	if (sharedResult)
+	{
+		dropConnectionAfterBadRow(conn);
+		return EOF;
+	}
+	pqSaveErrorResult(conn);
+	/* Discard the failed message by pretending we read it */
+	conn->inCursor = conn->inStart + PQ_MSG_HEADER_LEN + msgLength;
+	return 0;
+}
+
+/*
  * parseInput subroutine to read a 'D' (row data) message.
  * We add another tuple to the existing PGresult structure.
  * Returns: 0 if completed message, EOF if error or not enough data yet.
@@ -1102,7 +1186,7 @@ failure:
  * tuple in conn->curTuple, and avoid reallocating already-allocated storage.
  */
 static int
-getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamingCursorRows)
+getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamingCursorRows, int sharedResult)
 {
 	PGresult   *result = conn->result;
 	int			nfields = result->numAttributes;
@@ -1110,6 +1194,7 @@ getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamin
 	int			tupnfields;		/* # fields from tuple */
 	int			vlen;			/* length of the current field value */
 	int			i;
+	int			msgEnd = conn->inStart + PQ_MSG_HEADER_LEN + msgLength;	/* first byte after this message */
 
 	if ( !conn->rows_only )
 	{ //!FIX mag tmp hack to limit # of rows
@@ -1146,7 +1231,9 @@ getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamin
 	    tup = conn->curTuple;
 
 	    /* Get the field count and make sure it's what we expect */
-	    if (pqGetInt(&tupnfields, 2, conn))
+	    if (msgEnd - conn->inCursor < PQ_INT16_LEN)
+		    return badDataRow(conn, msgLength, "field count does not fit", sharedResult);
+	    if (pqGetInt(&tupnfields, PQ_INT16_LEN, conn))
 		    return EOF;
 
 	    if (tupnfields != nfields)
@@ -1163,8 +1250,15 @@ getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamin
 	    /* Scan the fields */
 	    for (i = 0; i < nfields; i++)
 	    {
-		    /* get the value length */
-		    if (pqGetInt(&vlen, 4, conn))
+		    /*
+		     * Every length comes from the server and must fit in what is
+		     * left of this message. The caller only gets here once the whole
+		     * message is buffered, so a short message is malformed, not
+		     * incomplete, and waiting for more bytes would never end.
+		     */
+		    if (msgEnd - conn->inCursor < PQ_INT32_LEN)
+			    return badDataRow(conn, msgLength, "field length does not fit", sharedResult);
+		    if (pqGetInt(&vlen, PQ_INT32_LEN, conn))
 			    return EOF;
 		    if (vlen == -1)
 		    {
@@ -1173,8 +1267,8 @@ getAnotherTuple(PGconn *conn, int msgLength, PGresAttValue **pTup, int iStreamin
 			    tup[i].len = NULL_LEN;
 			    continue;
 		    }
-		    if (vlen < 0)
-			    vlen = 0;
+		    if (vlen < 0 || vlen > msgEnd - conn->inCursor)
+			    return badDataRow(conn, msgLength, "invalid column length", sharedResult);
 		    if (tup[i].value == NULL)
 		    {
 				bool		isbinary =  (result->attDescs) ? (result->attDescs[i].format != 0) : FALSE;

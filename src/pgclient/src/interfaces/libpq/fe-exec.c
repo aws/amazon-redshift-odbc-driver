@@ -1852,6 +1852,22 @@ void _pqGetResultLoopOnThread(void *_pCscStatementContext)
 			RS_LOG_ERROR("STRIO", "Socket error in streaming cursor read loop: sock=%d status=%d errno=%d errMsg=[%s]",
 				conn->sock, (int)conn->status, SOCK_ERRNO,
 				conn->errorMessage.data ? conn->errorMessage.data : "(null)");
+
+			/*
+			 * On the client-side-cursor thread the current result may already
+			 * be in the caller's hands, which then owns it and frees it at
+			 * statement close. Detach it only then, as the parser does when it
+			 * passes a result back; pqSaveErrorResult would free it under the
+			 * caller. A later result of a batch that was not handed over yet
+			 * is still ours, and pqSaveErrorResult frees it.
+			 */
+			if (pCscStatementContext->m_calledFromCscThread &&
+				pCscStatementContext->m_pMessageLoopState &&
+				pCscStatementContext->m_pMessageLoopState->rowsInMemReturned)
+			{
+				conn->result = NULL;
+				conn->curTuple = NULL;
+			}
 			pqSaveErrorResult(conn);
 			conn->asyncStatus = PGASYNC_IDLE;
             pCscStatementContext->iSocketError = TRUE;

@@ -649,6 +649,15 @@ extern int	pqGets_append(PQExpBuffer buf, PGconn *conn);
 extern int	pqPuts(const char *s, PGconn *conn);
 extern int	pqGetnchar(char *s, size_t len, PGconn *conn);
 extern int	pqPutnchar(const char *s, size_t len, PGconn *conn);
+/*
+ * Sizes on the wire of a protocol 3 message: one type byte, then a 4-byte
+ * length that counts itself and the body but not the type byte.
+ */
+#define PQ_MSG_TYPE_LEN		1
+#define PQ_INT16_LEN		2
+#define PQ_INT32_LEN		4
+#define PQ_MSG_HEADER_LEN	(PQ_MSG_TYPE_LEN + PQ_INT32_LEN)
+
 extern int	pqGetInt(int *result, size_t bytes, PGconn *conn);
 extern int	pqPutInt(int value, size_t bytes, PGconn *conn);
 extern int	pqPutMsgStart(char msg_type, bool force_len, PGconn *conn);
