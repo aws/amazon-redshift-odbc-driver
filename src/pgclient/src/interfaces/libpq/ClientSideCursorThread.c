@@ -74,8 +74,11 @@ runCscThread(void *pArg)
     RS_LOG_DEBUG("CSCINF", "CSC background thread: FINISHED (tid=%lu)",
                 (unsigned long)rsGetCurrentThreadId());
 
-    resetFromCscThread(pCscThread->m_cscExecutor);
+    // The statement's state is reset before the thread is marked finished, so
+    // a caller that sees it finished (SQLDisconnect, before it frees the
+    // statements) knows the thread no longer uses that state.
     resetCscStatementConext(pCscThread->m_cscStatementContext);
+    resetFromCscThread(pCscThread->m_cscExecutor);
     pCscThread->m_cscExecutor = NULL;
     pCscThread->m_cscStatementContext = NULL;
     pCscThread = releaseCscThread(pCscThread);

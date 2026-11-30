@@ -65,6 +65,8 @@ void resetFromCscThread(void *_pCscExecutor);
 
 void pgWaitForCscNextResult(void *_pCscStatementContext, PGresult * res, int resultExecutionNumber);
 void pgWaitForCscThreadToFinish(PGconn *conn, int calledFromConnectionClose);
+// Tells whether the connection's client-side cursor thread is still reading results.
+int pgIsCscThreadRunning(PGconn *conn);
 
 
 #ifdef __cplusplus

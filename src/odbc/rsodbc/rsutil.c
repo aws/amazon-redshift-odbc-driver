@@ -27,6 +27,7 @@
 #include <codecvt>
 #include <optional>
 #include <mutex>
+#include <unordered_map>
 #include <math.h>
 #include <float.h>
 
@@ -210,6 +211,7 @@ int isEndOfStreamingCursor(void *_pCscStatementContext);
 int isEndOfStreamingCursorQuery(void *_pCscStatementContext);
 int getStreamingCursorBatchNumber(void *_pCscStatementContext);
 void resetStreamingCursorBatchNumber(void *_pCscStatementContext);
+int pgIsCscThreadRunning(PGconn *conn);
 unsigned char hex_to_binary(char in_hex);
 #ifdef __cplusplus
 }
@@ -377,11 +379,78 @@ void removeConnection(RS_CONN_INFO *pConn)
 
 /*====================================================================================================================================================*/
 
+// The statements and descriptors not yet freed, with their handle type.
+// SQLDisconnect frees a connection's statements and explicit descriptors, so
+// a handle the application keeps after it is freed memory; the free and
+// diagnostic entry points look it up here before they use it. The type is
+// kept because the allocator can reuse a freed statement's address for a
+// descriptor, or the other way round. Both are allocated once and never
+// destroyed, so a handle that an application frees from its own static
+// destructor at process exit is still looked up in a valid set.
+static std::mutex &liveHandlesLock()
+{
+    static std::mutex *const pLock{new std::mutex};
+    return *pLock;
+}
+
+static std::unordered_map<void const *, SQLSMALLINT> &liveHandles()
+{
+    static std::unordered_map<void const *, SQLSMALLINT> *const pHandles{
+        new std::unordered_map<void const *, SQLSMALLINT>};
+    return *pHandles;
+}
+
+/**
+ * @brief Records a statement or descriptor handle as allocated.
+ * @param pHandle The handle; it must be valid.
+ * @param hHandleType SQL_HANDLE_STMT or SQL_HANDLE_DESC.
+ */
+static void registerLiveHandle(void const *pHandle, SQLSMALLINT hHandleType)
+{
+    std::lock_guard<std::mutex> const lock{liveHandlesLock()};
+    liveHandles()[pHandle] = hHandleType;
+}
+
+/**
+ * @brief Records a statement or descriptor handle as freed.
+ * @param pHandle The handle.
+ */
+static void unregisterLiveHandle(void const *pHandle)
+{
+    std::lock_guard<std::mutex> const lock{liveHandlesLock()};
+    liveHandles().erase(pHandle);
+}
+
+/**
+ * @brief Tells whether a statement or descriptor handle is allocated, not yet
+ *        freed and of the given type, without reading the memory it points to.
+ *        Best effort: it covers a handle used after SQLDisconnect freed it, on
+ *        one thread. A freed address that the allocator gives to a new handle
+ *        of the same type looks allocated again, and a free on another thread
+ *        between this check and the caller's use is not covered.
+ * @param pHandle The handle the application passed.
+ * @param hHandleType SQL_HANDLE_STMT or SQL_HANDLE_DESC.
+ * @return TRUE if the handle is an allocated handle of that type.
+ */
+int isLiveHandle(void const *pHandle, SQLSMALLINT hHandleType)
+{
+    std::lock_guard<std::mutex> const lock{liveHandlesLock()};
+    std::unordered_map<void const *, SQLSMALLINT> const &handles{liveHandles()};
+    auto const found{handles.find(pHandle)};
+    return (pHandle != nullptr && found != handles.end() && found->second == hHandleType)
+        ? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
 //---------------------------------------------------------------------------------------------------------igarish
 // Add statement in the list.
 //
 void addStatement(RS_CONN_INFO *pConn, RS_STMT_INFO *pStmt)
 {
+    // Registered first, so a statement in the list is always registered.
+    registerLiveHandle(pStmt, SQL_HANDLE_STMT);
+
     // Put HSTMT in front in HDBC list
     pStmt->pNext = pConn->phstmtHead;
     pConn->phstmtHead = pStmt;
@@ -397,6 +466,8 @@ void removeStatement(RS_STMT_INFO *pStmt)
     RS_CONN_INFO *pConn;
     RS_STMT_INFO *curr;
     RS_STMT_INFO *prev;
+
+    unregisterLiveHandle(pStmt);
 
     // Remove from HDBC list
     pConn = pStmt->phdbc;
@@ -2030,7 +2101,7 @@ SQLRETURN onConnectExecute(RS_CONN_INFO *pConn, char *pCmd)
     rc = RS_SQLAllocHandle(SQL_HANDLE_STMT, pConn, &phstmt);
     if(rc == SQL_SUCCESS)
     {
-        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)pCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE);
+        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)pCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE, FALSE);
         if(rc == SQL_SUCCESS)
         {
             rc = RS_SQLFreeHandle(SQL_HANDLE_STMT, phstmt);
@@ -2133,7 +2204,7 @@ SQLRETURN onConnectAuditInfoExecute(RS_CONN_INFO *pConn)
         rc = RS_SQLAllocHandle(SQL_HANDLE_STMT, pConn, &phstmt);
         if(rc == SQL_SUCCESS)
         {
-            rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szAuditCommands, SQL_NTS, FALSE, FALSE, FALSE, FALSE);
+            rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szAuditCommands, SQL_NTS, FALSE, FALSE, FALSE, FALSE, FALSE);
             if(rc == SQL_SUCCESS)
             {
                 rc = RS_SQLFreeHandle(SQL_HANDLE_STMT, phstmt);
@@ -2172,7 +2243,7 @@ SQLRETURN getGucVariableVal(RS_CONN_INFO *pConn, char *pVarName, char *pVarVal, 
     rc = RS_SQLAllocHandle(SQL_HANDLE_STMT, pConn, &phstmt);
     if(rc == SQL_SUCCESS)
     {
-        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE);
+        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE, FALSE);
         if(rc == SQL_SUCCESS)
         {
             rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, SQL_FETCH_NEXT, 0);
@@ -2219,7 +2290,7 @@ SQLRETURN getOneQueryVal(RS_CONN_INFO *pConn, char * pSqlCmd, char *pVarBuf, int
 	rc = RS_SQLAllocHandle(SQL_HANDLE_STMT, pConn, &phstmt);
 	if (rc == SQL_SUCCESS)
 	{
-		rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)pSqlCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE);
+		rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)pSqlCmd, SQL_NTS, FALSE, FALSE, FALSE, FALSE, FALSE);
 		if (rc == SQL_SUCCESS)
 		{
 			rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, SQL_FETCH_NEXT, 0);
@@ -12742,6 +12813,8 @@ RS_DESC_INFO *allocateDesc(RS_CONN_INFO *pConn, int iType, int iImplicit)
 {
     RS_DESC_INFO *pDesc = (RS_DESC_INFO *)new RS_DESC_INFO(pConn, iType, (iImplicit) ? SQL_DESC_ALLOC_AUTO : SQL_DESC_ALLOC_USER);
 
+    registerLiveHandle(pDesc, SQL_HANDLE_DESC);
+
     return pDesc;
 }
 
@@ -12805,6 +12878,7 @@ RS_DESC_INFO *releaseDescriptor(RS_DESC_INFO *pDesc, int iImplicit)
             pDesc->pErrorList = clearErrorList(pDesc->pErrorList);
 
             // Free descriptor
+            unregisterLiveHandle(pDesc);
             delete pDesc;
             pDesc = NULL;
         }
@@ -16164,6 +16238,14 @@ void readCscOptionsForDsnlessConnection(RS_CONNECT_PROPS_INFO *pConnectProps)
 	}
 
 	optionVal[0] = '\0';
+	readOptions = readDriverOptionFromIniFile(RS_ENFORCE_SINGLE_STATEMENT, optionVal, sizeof(optionVal));
+	if(readOptions && optionVal[0] != '\0')
+	{
+		pConnectProps->iEnforceSingleStatement =
+			RS_CONN_INFO::convertToBoolVal(optionVal) ? 1 : 0;
+	}
+
+	optionVal[0] = '\0';
 	readOptions = readDriverOptionFromIniFile("Fetch", optionVal, sizeof(optionVal));
 	if(readOptions && optionVal[0] != '\0')
 	{
@@ -16767,6 +16849,382 @@ int doesAnyOtherStreamingCursorOpen(RS_CONN_INFO *pConn, RS_STMT_INFO *pStmt)
 	return rc;
 }
 
+/*====================================================================================================================================================*/
+
+// Native error code ODBC 1.x reports when another statement is in progress
+// (PGOConcurrentStatementError in its PGOMessages.xml).
+#define RS_STATEMENT_IN_PROGRESS_NATIVE_ERROR 140
+
+/**
+ * @brief Tells whether the connection's EnforceSingleStatement option is on.
+ * @param pStmt The statement; nullptr is allowed.
+ * @return TRUE if the option is on for the statement's connection.
+ */
+static int isEnforcingSingleStatement(RS_STMT_INFO *pStmt)
+{
+	return (pStmt != nullptr && pStmt->phdbc != nullptr
+			&& pStmt->phdbc->pConnectProps != nullptr
+			&& pStmt->phdbc->pConnectProps->iEnforceSingleStatement)
+		? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether the connection's client-side cursor (CscEnable=1)
+ *        thread is still reading a query's results. Under
+ *        EnforceSingleStatement only the statement that has the connection
+ *        runs queries, so the thread reads that statement's results.
+ * @param pStmt The statement; it must be valid.
+ * @return TRUE if the thread is still reading.
+ */
+static int isCscReaderRunning(RS_STMT_INFO *pStmt)
+{
+	return (pStmt->phdbc->pConnectProps->iCscEnable
+			&& pgIsCscThreadRunning(pStmt->phdbc->pgConn))
+		? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether libpq still has data for a statement on the wire: an
+ *        open portal with rows left, a client-side cursor thread still
+ *        reading, or a started streaming cursor whose query has not been read
+ *        to the end (the test doesAnyOtherStreamingCursorOpen uses).
+ * @param pStmt The statement; it must be valid.
+ * @param iCountCscReader FALSE to leave a running client-side cursor thread
+ *        out, for a result the application has fetched to the end.
+ * @return TRUE if data for the statement is still on the wire.
+ */
+static int hasDataLeftOnWire(RS_STMT_INFO *pStmt, int iCountCscReader)
+{
+	if(pStmt->iPortalActive && pStmt->iPortalSuspended)
+	{
+		return TRUE;
+	}
+
+	// With CscEnable=1 a background thread reads the query's results off the
+	// wire; the streaming checks below do not apply, since CSC turns the
+	// streaming cursor off.
+	if(iCountCscReader && isCscReaderRunning(pStmt))
+	{
+		return TRUE;
+	}
+
+	if(pStmt->pCscStatementContext && isStreamingCursorMode(pStmt)
+		&& !isEndOfStreamingCursorQuery(pStmt->pCscStatementContext)
+		&& (getStreamingCursorBatchNumber(pStmt->pCscStatementContext) > 0))
+	{
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief For the EnforceSingleStatement option, gives the connection to an
+ *        application statement before it uses libpq, as ODBC 1.x does. The
+ *        statement keeps it until its work on the connection is done.
+ * @param pStmt The statement; it must be valid.
+ * @param pNewClaim Out: TRUE if this call gave the connection to pStmt.
+ * @return FALSE if another statement has the connection, otherwise TRUE.
+ */
+int claimConnectionForStatement(RS_STMT_INFO *pStmt, int *pNewClaim)
+{
+	RS_STMT_INFO *pOwner = nullptr;
+
+	*pNewClaim = FALSE;
+	if(!isEnforcingSingleStatement(pStmt))
+	{
+		return TRUE;
+	}
+
+	if(pStmt->phdbc->pSingleStatementOwner.compare_exchange_strong(pOwner, pStmt))
+	{
+		*pNewClaim = TRUE;
+		return TRUE;
+	}
+
+	// pOwner now holds the statement that has the connection.
+	return (pOwner == pStmt) ? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether a statement other than pStmt has the connection, for
+ *        the calls that are checked but do not keep it.
+ * @param pStmt The statement asking; it must be valid.
+ * @return TRUE if another statement has the connection.
+ */
+int isConnectionClaimedByOtherStatement(RS_STMT_INFO *pStmt)
+{
+	RS_STMT_INFO *pOwner;
+
+	if(!isEnforcingSingleStatement(pStmt))
+	{
+		return FALSE;
+	}
+
+	pOwner = pStmt->phdbc->pSingleStatementOwner.load();
+	return (pOwner != nullptr && pOwner != pStmt) ? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Takes the connection back from pStmt, if pStmt has it. This runs
+ *        even when the option is now off, so a claim taken before a
+ *        reconnect turned the option off cannot outlive its statement.
+ * @param pStmt The statement; nullptr is allowed.
+ */
+void releaseConnectionFromStatement(RS_STMT_INFO *pStmt)
+{
+	RS_STMT_INFO *pOwner = pStmt;
+
+	if(pStmt == nullptr || pStmt->phdbc == nullptr)
+	{
+		return;
+	}
+
+	// Clears the owner only if it is pStmt; otherwise changes nothing.
+	pStmt->phdbc->pSingleStatementOwner.compare_exchange_strong(pOwner, nullptr);
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Clears the connection's EnforceSingleStatement claim, whichever
+ *        statement has it. SQLDisconnect calls it, because no statement
+ *        keeps the connection across a disconnect.
+ * @param pConn The connection; it must be valid.
+ */
+void releaseConnectionClaim(RS_CONN_INFO *pConn)
+{
+	pConn->pSingleStatementOwner.store(nullptr);
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether a statement has an open cursor: a result with columns
+ *        that the application can still fetch from. A forward-only cursor whose
+ *        current result was fetched to the end has none: later results of a
+ *        batch that are already in memory do not count, and SQLMoreResults
+ *        claims the connection only to read one from the wire
+ *        (doesNextResultNeedConnection). A scrollable cursor stays open until
+ *        it is closed, because it can move back to an earlier row.
+ * @param pStmt The statement; it must be valid.
+ * @return TRUE if the statement has an open cursor.
+ */
+static int hasOpenCursor(RS_STMT_INFO *pStmt)
+{
+	RS_RESULT_INFO *pResult;
+
+	if(pStmt->pResultHead != nullptr && pStmt->pResultHead->iFetchedToEnd
+		&& isForwardOnlyCursor(pStmt))
+	{
+		return FALSE;
+	}
+
+	// A result with no columns holds only a row count.
+	for(pResult = pStmt->pResultHead; pResult != nullptr; pResult = pResult->pNext)
+	{
+		if(pResult->iNumberOfCols > 0)
+		{
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether a statement still holds the connection, for every
+ *        EnforceSingleStatement release site: its asynchronous execute is still
+ *        running, it is waiting for data-at-execution, data for it is on the
+ *        wire, or (when iCountCursor is TRUE) it has an open cursor.
+ * @param pStmt The statement; it must be valid.
+ * @param iCountCursor FALSE after a failed execute, which leaves no cursor
+ *        the application can fetch from: the driver manager returns HY010 to
+ *        SQLFetch.
+ * @param iCountCscReader Passed to hasDataLeftOnWire.
+ * @return TRUE if the statement still holds the connection.
+ */
+static int doesStatementHoldConnection(RS_STMT_INFO *pStmt, int iCountCursor, int iCountCscReader)
+{
+	// Set when the data-at-execution sequence starts and cleared when it ends
+	// (needDataAtExec, resetAndReleaseDataAtExec), for a synchronous or an
+	// asynchronous execute.
+	if((pStmt->pExecThread != nullptr && checkExecutingThread(pStmt) == SQL_STILL_EXECUTING)
+		|| pStmt->pAPDRecDataAtExec != nullptr || hasDataLeftOnWire(pStmt, iCountCscReader))
+	{
+		return TRUE;
+	}
+
+	return (iCountCursor && hasOpenCursor(pStmt)) ? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Takes the connection back after an execute, SQLParamData,
+ *        SQLMoreResults, a prepare or a catalog call, when the statement no
+ *        longer holds it (doesStatementHoldConnection).
+ * @param pStmt The statement; it must be valid.
+ * @param rc The call's return code. SQL_NEED_DATA and SQL_STILL_EXECUTING
+ *        keep the connection, since the statement is still using it.
+ */
+void releaseConnectionIfStatementDone(RS_STMT_INFO *pStmt, SQLRETURN rc)
+{
+	if(!isEnforcingSingleStatement(pStmt)
+		|| rc == SQL_NEED_DATA || rc == SQL_STILL_EXECUTING
+		|| doesStatementHoldConnection(pStmt, (rc != SQL_ERROR) ? TRUE : FALSE, TRUE))
+	{
+		return;
+	}
+
+	releaseConnectionFromStatement(pStmt);
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Tells whether SQLMoreResults needs the connection to move past the
+ *        current result: only when the next result has to be read from the
+ *        wire. A later result already in memory needs no connection, as
+ *        releaseConnectionAfterFetch assumes when it releases at the end of
+ *        the current result.
+ * @param pStmt The statement; it must be valid and have a current result.
+ * @return TRUE if SQLMoreResults has to claim the connection.
+ */
+int doesNextResultNeedConnection(RS_STMT_INFO *pStmt)
+{
+	if(pStmt->pResultHead->pNext == nullptr && isCscReaderRunning(pStmt))
+	{
+		return TRUE;
+	}
+
+	return (pStmt->pResultHead->pNext == nullptr
+			&& pStmt->pCscStatementContext && isStreamingCursorMode(pStmt)
+			&& !libpqIsEndOfStreamingCursorQuery(pStmt))
+		? TRUE : FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Takes the connection back after a fetch, when the statement no
+ *        longer holds it (doesStatementHoldConnection). A block fetch that
+ *        reaches the end of the result returns SQL_SUCCESS for the rows it
+ *        got, so the decision does not depend on the return code. A dead
+ *        stream gives the connection back on the read-error path itself
+ *        (SQLFetch's streaming branch).
+ * @param pStmt The statement; it must be valid.
+ * @param rc The fetch's return code.
+ * @param iHadPortal TRUE if the statement had an open DECLARE/FETCH portal
+ *        before the fetch.
+ */
+void releaseConnectionAfterFetch(RS_STMT_INFO *pStmt, SQLRETURN rc, int iHadPortal)
+{
+	if(!isEnforcingSingleStatement(pStmt))
+	{
+		return;
+	}
+
+	// A failed DECLARE/FETCH batch closes the portal the fetch started with,
+	// so no cursor is left. Any other error, such as a conversion error,
+	// leaves the cursor open and fetchable.
+	int const iCursorClosed{(rc == SQL_ERROR && iHadPortal && !pStmt->iPortalActive)
+		? TRUE : FALSE};
+
+	// A forward-only result fetched to the end has been read by the
+	// client-side cursor thread. The thread can still be reading what follows
+	// it (the end of the query, or a later result of a batch) into memory, and
+	// the next query on the connection waits for the thread before it uses the
+	// socket, so the thread alone does not keep the connection. Counting it
+	// would keep it with nothing left to fetch, as no later call decides again.
+	int const iReadToEnd{(pStmt->pResultHead != nullptr && pStmt->pResultHead->iFetchedToEnd
+		&& isForwardOnlyCursor(pStmt)) ? TRUE : FALSE};
+	if(doesStatementHoldConnection(pStmt, iCursorClosed ? FALSE : TRUE, iReadToEnd ? FALSE : TRUE))
+	{
+		return;
+	}
+
+	releaseConnectionFromStatement(pStmt);
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief For the EnforceSingleStatement option, reads the rest of the current
+ *        result off the wire when SQL_ATTR_MAX_ROWS ends it, so the statement
+ *        can give the connection back at SQL_NO_DATA. The application never
+ *        sees those rows. A later result of a batch stays on the wire for
+ *        SQLMoreResults, and keeps the connection.
+ *        Mainline reads the same rows off when the result is released
+ *        (releaseResult), so this moves that read to the row limit.
+ * @param pStmt The statement; it must be valid.
+ * @param pResult The statement's current result.
+ * @return TRUE if reading the stream failed; the caller reports it and
+ *         retires the stream, as for a failed streaming batch read.
+ */
+int finishResultAtRowLimit(RS_STMT_INFO *pStmt, RS_RESULT_INFO *pResult)
+{
+	if(!isEnforcingSingleStatement(pStmt) || !isForwardOnlyCursor(pStmt))
+	{
+		return FALSE;
+	}
+
+	if(pStmt->iPortalActive && pStmt->iPortalSuspended)
+	{
+		// The portal's batches are fetched under the multi-statement lock,
+		// which libpqPortalClose takes, as libpqPortalFetchNextBatch does.
+		libpqPortalClose(pStmt, TRUE);
+	}
+	else if(pStmt->pCscStatementContext && isStreamingCursorMode(pStmt)
+		&& pResult->pgResult
+		&& (PQresultStatus(pResult->pgResult) == PGRES_TUPLES_OK)
+		&& !libpqIsEndOfStreamingCursor(pStmt))
+	{
+		// No lock, as for the streaming batch read in the same fetch.
+		if(libpqSkipCurrentResultOfStreamingCursor(pStmt, pStmt->pCscStatementContext,
+				pResult->pgResult, pStmt->phdbc->pgConn, FALSE))
+		{
+			return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Adds the diagnostic for an EnforceSingleStatement rejection. The
+ *        SQLSTATE, native code and text are the ones ODBC 1.x reports, on
+ *        purpose: the option exists so that 1.x applications behave the same.
+ *        The ODBC specification defines HY014 as a handle limit.
+ * @param pStmt The rejected statement; it must be valid.
+ */
+void addStatementInProgressError(RS_STMT_INFO *pStmt)
+{
+	// Leave the application exactly one diagnostic for this failure.
+	pStmt->pErrorList = clearErrorList(pStmt->pErrorList);
+	addError(&pStmt->pErrorList, "HY014",
+			 "Error occurred while trying to run statement: "
+			 "a statement is already in progress",
+			 RS_STATEMENT_IN_PROGRESS_NATIVE_ERROR, nullptr);
+
+	RS_LOG_DEBUG("EXECUTE",
+				 "EnforceSingleStatement=1, rejected: "
+				 "another statement on this connection is in progress");
+}
 
 /*====================================================================================================================================================*/
 
@@ -16821,6 +17279,11 @@ int updateOutBindParametersValue(RS_STMT_INFO *pStmt)
 		rc = RS_STMT_INFO::RS_SQLFetchScroll((SQLHSTMT)pStmt, SQL_FETCH_NEXT, 0);
 		if (rc == SQL_SUCCESS)
 		{
+			// The driver read the only row itself, so the application has no
+			// cursor here, and the statement does not keep the connection for
+			// one (EnforceSingleStatement).
+			pResult->iFetchedToEnd = 1;
+
 			// Getdata for each OUT/INOUT parameter
 			RS_DESC_REC *pDescRec;
 			int iNumBindParams = countBindParams(pStmt->pStmtAttr->pAPD->pDescRecHead);
@@ -18155,6 +18618,18 @@ SQLRETURN validateStatementForCatalogFunction(SQLHSTMT phstmt) {
                  "Invalid cursor state: A cursor is open on the statement",
                  0,
                  NULL);
+        return SQL_ERROR;
+    }
+
+    // EnforceSingleStatement: a catalog call claims the connection here,
+    // after the statement's own cursor check, whatever its arguments and
+    // whether or not it runs a query, so it is refused while another statement
+    // has the connection and HY014 is its only diagnostic. The calling
+    // function gives the claim back unless its result keeps it
+    // (releaseConnectionIfStatementDone).
+    int iNewClaim = FALSE;
+    if (!claimConnectionForStatement(pStmt, &iNewClaim)) {
+        addStatementInProgressError(pStmt);
         return SQL_ERROR;
     }
     return SQL_SUCCESS;

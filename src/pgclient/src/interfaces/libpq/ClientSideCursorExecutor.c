@@ -100,6 +100,14 @@ ClientSideCursorResult *createCSCResultObj(void *_pCscExecutor, int maxRows, int
 //---------------------------------------------------------------------------------------------------------igarish
 // Wait for csc thread to finish.
 //
+int pgIsCscThreadRunning(PGconn *conn)
+{
+    // runCscThread clears m_cscThread when it has read the query's results.
+    return (conn && conn->m_pCscExecutor && conn->m_pCscExecutor->m_cscThread != NULL);
+}
+
+/*====================================================================================================================================================*/
+
 void pgWaitForCscThreadToFinish(PGconn *conn, int calledFromConnectionClose)
 {
     if(conn && conn->m_pCscExecutor)

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <climits>
 #include <iomanip>
+#include <cctype>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -9453,4 +9454,608 @@ TEST(LogLevelValue, only_whole_numbers_from_off_to_trace_are_levels) {
         EXPECT_EQ(parseLogLevelValue(text), -1);
     }
     EXPECT_EQ(parseLogLevelValue(nullptr), -1);
+}
+
+// Statements on one connection for the EnforceSingleStatement claim tests.
+// The option is on unless a test turns it off.
+// The streaming cursor state the claim tests set up (MessageLoopState.c).
+extern "C" {
+typedef int CSC_RESULT_HANDLER_CALLBACK(void *pCallerContext, PGresult *pgResult);
+struct _CscStatementContext *createCscStatementContext(
+    void *pCallerContext, CSC_RESULT_HANDLER_CALLBACK *pResultHandlerCallbackFunc,
+    PGconn *conn, int iUseMsgLoop);
+struct _CscStatementContext *releaseCscStatementContext(
+    struct _CscStatementContext *pCscStatementContext);
+void setEndOfStreamingCursorQuery(void *_pCscStatementContext, int flag);
+}
+
+class SingleStatementClaim : public ::testing::Test {
+  protected:
+    RS_ENV_INFO m_env;
+    RS_CONNECT_PROPS_INFO m_props;
+    RS_CONN_ATTR_INFO m_connAttr;
+    RS_CONN_INFO m_conn{&m_env};
+    RS_STMT_INFO m_first{&m_conn};
+    RS_STMT_INFO m_second{&m_conn};
+    RS_STMT_ATTR_INFO *m_firstAttr{nullptr};
+    RS_STMT_ATTR_INFO *m_secondAttr{nullptr};
+
+    void SetUp() override {
+        m_props.iEnforceSingleStatement = 1;
+        m_conn.pConnectProps = &m_props;
+        m_conn.pConnAttr = &m_connAttr;
+        m_firstAttr = new RS_STMT_ATTR_INFO(&m_conn, &m_first);
+        m_secondAttr = new RS_STMT_ATTR_INFO(&m_conn, &m_second);
+        m_first.pStmtAttr = m_firstAttr;
+        m_second.pStmtAttr = m_secondAttr;
+    }
+
+    void TearDown() override {
+        // Detach the fixture's objects before the handles go out of scope.
+        m_first.pResultHead = nullptr;
+        m_second.pResultHead = nullptr;
+        m_first.pStmtAttr = nullptr;
+        m_second.pStmtAttr = nullptr;
+        delete m_firstAttr;
+        delete m_secondAttr;
+        m_conn.pConnectProps = nullptr;
+        m_conn.pConnAttr = nullptr;
+    }
+
+    // Gives the connection to pStmt and checks that the claim is new.
+    static void claimNew(RS_STMT_INFO *pStmt) {
+        int newClaim{FALSE};
+        ASSERT_EQ(claimConnectionForStatement(pStmt, &newClaim), TRUE);
+        ASSERT_EQ(newClaim, TRUE);
+    }
+
+    RS_STMT_INFO *owner() const { return m_conn.pSingleStatementOwner; }
+};
+
+TEST_F(SingleStatementClaim, option_off_never_claims) {
+    m_props.iEnforceSingleStatement = 0;
+    int newClaim{TRUE};
+
+    EXPECT_EQ(claimConnectionForStatement(&m_first, &newClaim), TRUE);
+    EXPECT_EQ(newClaim, FALSE);
+    EXPECT_EQ(claimConnectionForStatement(&m_second, &newClaim), TRUE);
+    EXPECT_EQ(owner(), nullptr) << "a claim was recorded with the option off";
+}
+
+TEST_F(SingleStatementClaim, first_claim_wins_and_the_owner_can_claim_again) {
+    claimNew(&m_first);
+    int newClaim{TRUE};
+
+    EXPECT_EQ(claimConnectionForStatement(&m_second, &newClaim), FALSE)
+        << "a second statement got the connection while the first had it";
+    EXPECT_EQ(claimConnectionForStatement(&m_first, &newClaim), TRUE);
+    EXPECT_EQ(newClaim, FALSE) << "the owner's own claim counted as new";
+    EXPECT_EQ(isConnectionClaimedByOtherStatement(&m_second), TRUE);
+    EXPECT_EQ(isConnectionClaimedByOtherStatement(&m_first), FALSE);
+}
+
+TEST_F(SingleStatementClaim, only_the_owner_releases) {
+    claimNew(&m_first);
+
+    releaseConnectionFromStatement(&m_second);
+    EXPECT_EQ(owner(), &m_first) << "a statement without the connection released it";
+
+    releaseConnectionFromStatement(&m_first);
+    EXPECT_EQ(owner(), nullptr);
+    claimNew(&m_second);
+}
+
+// Two threads claiming at the same moment: exactly one gets the connection.
+TEST_F(SingleStatementClaim, concurrent_claims_have_one_winner) {
+    for (int round = 0; round < 200; ++round) {
+        std::atomic<bool> start{false};
+        int firstRc{FALSE};
+        int secondRc{FALSE};
+        auto claim = [&start](RS_STMT_INFO *pStmt, int *pRc) {
+            while (!start.load()) {
+                std::this_thread::yield();
+            }
+            int newClaim{FALSE};
+            *pRc = claimConnectionForStatement(pStmt, &newClaim);
+        };
+        std::thread firstThread(claim, &m_first, &firstRc);
+        std::thread secondThread(claim, &m_second, &secondRc);
+        start.store(true);
+        firstThread.join();
+        secondThread.join();
+
+        ASSERT_EQ(firstRc + secondRc, 1) << "round " << round;
+        releaseConnectionFromStatement(&m_first);
+        releaseConnectionFromStatement(&m_second);
+    }
+}
+
+TEST_F(SingleStatementClaim, execute_end_keeps_the_connection_only_for_a_result_with_columns) {
+    RS_RESULT_INFO rowCount{nullptr, nullptr};
+    RS_RESULT_INFO select{nullptr, nullptr};
+    rowCount.iNumberOfCols = 0;
+    select.iNumberOfCols = 1;
+
+    struct Case {
+        char const *label;
+        SQLRETURN rc;
+        RS_RESULT_INFO *pResult;
+        bool keeps;
+    };
+    for (Case const &testCase : {
+             Case{"failed execute", SQL_ERROR, &select, false},
+             Case{"waiting for data-at-execution", SQL_NEED_DATA, nullptr, true},
+             Case{"asynchronous execute running", SQL_STILL_EXECUTING, nullptr, true},
+             Case{"no result", SQL_SUCCESS, nullptr, false},
+             Case{"row count only", SQL_SUCCESS, &rowCount, false},
+             Case{"result with columns", SQL_SUCCESS, &select, true}}) {
+        SCOPED_TRACE(testCase.label);
+        claimNew(&m_first);
+        m_first.pResultHead = testCase.pResult;
+
+        releaseConnectionIfStatementDone(&m_first, testCase.rc);
+        EXPECT_EQ(owner() == &m_first, testCase.keeps);
+
+        releaseConnectionFromStatement(&m_first);
+        m_first.pResultHead = nullptr;
+    }
+}
+
+// A batch whose first result is a row count and whose later result is a
+// SELECT keeps the connection after the execute.
+TEST_F(SingleStatementClaim, execute_end_keeps_the_connection_for_a_later_select) {
+    RS_RESULT_INFO rowCount{nullptr, nullptr};
+    RS_RESULT_INFO select{nullptr, nullptr};
+    rowCount.iNumberOfCols = 0;
+    select.iNumberOfCols = 1;
+    rowCount.pNext = &select;
+    claimNew(&m_first);
+    m_first.pResultHead = &rowCount;
+
+    releaseConnectionIfStatementDone(&m_first, SQL_SUCCESS);
+    EXPECT_EQ(owner(), &m_first);
+    rowCount.pNext = nullptr;
+}
+
+// A suspended portal still has rows on the wire.
+TEST_F(SingleStatementClaim, execute_end_keeps_the_connection_for_a_suspended_portal) {
+    claimNew(&m_first);
+    m_first.iPortalActive = 1;
+    m_first.iPortalSuspended = 1;
+
+    releaseConnectionIfStatementDone(&m_first, SQL_SUCCESS);
+    EXPECT_EQ(owner(), &m_first);
+    m_first.iPortalActive = 0;
+    m_first.iPortalSuspended = 0;
+}
+
+// SQL_NO_DATA on a forward-only cursor gives the connection back, even when
+// a later result of the batch is still in memory, as nothing is on the wire.
+TEST_F(SingleStatementClaim, fetch_end_releases_a_forward_only_cursor) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    RS_RESULT_INFO later{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    later.iNumberOfCols = 1;
+    current.pNext = &later;
+    claimNew(&m_first);
+    m_first.pResultHead = &current;
+
+    releaseConnectionAfterFetch(&m_first, SQL_SUCCESS, FALSE);
+    EXPECT_EQ(owner(), &m_first) << "a fetch that returned a row released it";
+
+    // The fetch loop records the end of the result (RS_SQLFetchScroll).
+    current.iFetchedToEnd = 1;
+    releaseConnectionAfterFetch(&m_first, SQL_NO_DATA, FALSE);
+    EXPECT_EQ(owner(), nullptr);
+    current.pNext = nullptr;
+}
+
+// A block fetch that reaches the end returns SQL_SUCCESS for the rows it got,
+// and gives the connection back: the application stops when it gets fewer
+// rows than the rowset size.
+TEST_F(SingleStatementClaim, block_fetch_to_the_end_releases_the_connection) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    claimNew(&m_first);
+    m_first.pResultHead = &current;
+
+    releaseConnectionAfterFetch(&m_first, SQL_SUCCESS, FALSE);
+    EXPECT_EQ(owner(), &m_first) << "a full rowset released it";
+
+    current.iFetchedToEnd = 1;
+    releaseConnectionAfterFetch(&m_first, SQL_SUCCESS, FALSE);
+    EXPECT_EQ(owner(), nullptr)
+        << "a rowset that reached the end kept the connection";
+}
+
+// A scrollable cursor can move back after SQL_NO_DATA, so it keeps the
+// connection until it is closed.
+TEST_F(SingleStatementClaim, fetch_end_keeps_a_scrollable_cursor) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    m_firstAttr->iCursorType = SQL_CURSOR_STATIC;
+    m_firstAttr->iCursorScrollable = SQL_SCROLLABLE;
+    claimNew(&m_first);
+    m_first.pResultHead = &current;
+
+    current.iFetchedToEnd = 1;
+    releaseConnectionAfterFetch(&m_first, SQL_NO_DATA, FALSE);
+    EXPECT_EQ(owner(), &m_first);
+}
+
+// A DECLARE/FETCH portal fetched to the end has nothing on the wire.
+TEST_F(SingleStatementClaim, fetch_end_releases_a_drained_portal) {
+    m_first.iPortalActive = 1;
+    m_first.iPortalSuspended = 0;
+    claimNew(&m_first);
+
+    releaseConnectionAfterFetch(&m_first, SQL_NO_DATA, FALSE);
+    EXPECT_EQ(owner(), nullptr);
+    m_first.iPortalActive = 0;
+}
+
+// A fetch error keeps the connection while a cursor is left, including a
+// result the driver built itself, which has no libpq result (pgResult is
+// NULL), and releases it when the statement has no result at all.
+TEST_F(SingleStatementClaim, fetch_error_releases_only_without_a_cursor) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    current.pgResult = PQmakeEmptyPGresult(nullptr, PGRES_TUPLES_OK);
+    claimNew(&m_first);
+    m_first.pResultHead = &current;
+
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, FALSE);
+    EXPECT_EQ(owner(), &m_first) << "an error on a live result released it";
+
+    PQclear(current.pgResult);
+    current.pgResult = nullptr;
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, FALSE);
+    EXPECT_EQ(owner(), &m_first)
+        << "an error on a driver-built result released it";
+
+    m_first.pResultHead = nullptr;
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, FALSE);
+    EXPECT_EQ(owner(), nullptr) << "an error with no result kept it";
+}
+
+// SQLPrepareW refuses before it clears the statement's previous prepare, as
+// SQLPrepare does.
+TEST_F(SingleStatementClaim, wide_prepare_rejection_keeps_the_previous_prepare) {
+    claimNew(&m_first);
+    m_second.iFunctionCall = TRUE;
+    SQLWCHAR query[]{'S', 'E', 'L', 'E', 'C', 'T', ' ', '3', 0};
+
+    EXPECT_EQ(SQLPrepareW(&m_second, query, SQL_NTS), SQL_ERROR);
+    ASSERT_NE(m_second.pErrorList, nullptr);
+    EXPECT_STREQ(m_second.pErrorList->szSqlState, "HY014");
+    EXPECT_EQ(m_second.iFunctionCall, TRUE)
+        << "the rejected prepare cleared the statement's previous prepare";
+    EXPECT_EQ(owner(), &m_first);
+    m_second.pErrorList = clearErrorList(m_second.pErrorList);
+}
+
+// A claim taken before a reconnect turned the option off is still given back,
+// so it cannot outlive its statement.
+TEST_F(SingleStatementClaim, release_works_after_the_option_is_turned_off) {
+    claimNew(&m_first);
+    m_props.iEnforceSingleStatement = 0;
+
+    releaseConnectionFromStatement(&m_first);
+    EXPECT_EQ(owner(), nullptr) << "the claim outlived the option";
+}
+
+// SQLDisconnect clears the claim, so a reused handle starts unclaimed.
+// The end of a transaction gives back a claim the statement no longer needs;
+// an open cursor keeps it, as cursors survive a commit or rollback.
+// While another statement has the connection, each entry point that claims it
+// refuses a sibling before using libpq: HY014, native 140, as its only
+// diagnostic, and the owner keeps the claim.
+class SingleStatementRejection : public SingleStatementClaim {
+  protected:
+    void SetUp() override {
+        SingleStatementClaim::SetUp();
+        claimNew(&m_first);
+    }
+
+    void TearDown() override {
+        m_second.pErrorList = clearErrorList(m_second.pErrorList);
+        SingleStatementClaim::TearDown();
+    }
+
+    // Checks that rc and the diagnostics are the option's rejection.
+    void expectRejected(SQLRETURN rc, char const *what) {
+        EXPECT_EQ(rc, SQL_ERROR) << what;
+        ASSERT_NE(m_second.pErrorList, nullptr) << what;
+        EXPECT_STREQ(m_second.pErrorList->szSqlState, "HY014") << what;
+        EXPECT_EQ(m_second.pErrorList->lNativeErrCode, 140) << what;
+        EXPECT_EQ(m_second.pErrorList->pNext, nullptr)
+            << what << ": HY014 is not the only diagnostic";
+        EXPECT_EQ(owner(), &m_first) << what << " took the connection";
+    }
+};
+
+TEST_F(SingleStatementRejection, executes_are_refused) {
+    expectRejected(SQLExecDirect(&m_second, (SQLCHAR *)"SELECT 1", SQL_NTS),
+                   "SQLExecDirect");
+    SQLWCHAR const wide[]{'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0};
+    expectRejected(SQLExecDirectW(&m_second, (SQLWCHAR *)wide, SQL_NTS),
+                   "SQLExecDirectW");
+}
+
+TEST_F(SingleStatementRejection, prepares_are_refused) {
+    expectRejected(SQLPrepare(&m_second, (SQLCHAR *)"SELECT 1", SQL_NTS),
+                   "SQLPrepare");
+    SQLWCHAR const wide[]{'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0};
+    expectRejected(SQLPrepareW(&m_second, (SQLWCHAR *)wide, SQL_NTS),
+                   "SQLPrepareW");
+}
+
+// A catalog call is refused whatever its arguments, including the table-type
+// list and SQLGetTypeInfo, which build their results without a query.
+TEST_F(SingleStatementRejection, catalog_calls_are_refused) {
+    expectRejected(SQLTables(&m_second, nullptr, 0, nullptr, 0, nullptr, 0,
+                             (SQLCHAR *)"TABLE", SQL_NTS),
+                   "SQLTables");
+    expectRejected(SQLTables(&m_second, (SQLCHAR *)"", SQL_NTS, (SQLCHAR *)"",
+                             SQL_NTS, (SQLCHAR *)"", SQL_NTS, (SQLCHAR *)"%",
+                             SQL_NTS),
+                   "SQLTables table-type list");
+    expectRejected(SQLColumns(&m_second, nullptr, 0, nullptr, 0,
+                              (SQLCHAR *)"t", SQL_NTS, nullptr, 0),
+                   "SQLColumns");
+    expectRejected(SQLSpecialColumns(&m_second, SQL_ROWVER, nullptr, 0, nullptr,
+                                     0, (SQLCHAR *)"t", SQL_NTS,
+                                     SQL_SCOPE_SESSION, SQL_NULLABLE),
+                   "SQLSpecialColumns SQL_ROWVER");
+    expectRejected(SQLStatistics(&m_second, nullptr, 0, nullptr, 0,
+                                 (SQLCHAR *)"t", SQL_NTS, SQL_INDEX_ALL,
+                                 SQL_QUICK),
+                   "SQLStatistics");
+    expectRejected(SQLGetTypeInfo(&m_second, SQL_ALL_TYPES), "SQLGetTypeInfo");
+}
+
+// A call that fails on its own arguments gives back the claim it took.
+TEST_F(SingleStatementClaim, failed_calls_give_back_a_new_claim) {
+    SQLWCHAR const wide[]{'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0};
+
+    EXPECT_EQ(SQLPrepareW(&m_first, (SQLWCHAR *)wide, -5), SQL_ERROR);
+    EXPECT_EQ(owner(), nullptr) << "SQLPrepareW kept the claim";
+    EXPECT_EQ(SQLExecDirectW(&m_first, (SQLWCHAR *)wide, 0), SQL_ERROR);
+    EXPECT_EQ(owner(), nullptr) << "SQLExecDirectW kept the claim";
+    m_first.pErrorList = clearErrorList(m_first.pErrorList);
+}
+
+TEST_F(SingleStatementClaim, release_connection_claim_clears_any_owner) {
+    claimNew(&m_first);
+
+    releaseConnectionClaim(&m_conn);
+    EXPECT_EQ(owner(), nullptr) << "releaseConnectionClaim kept the owner";
+    claimNew(&m_second);
+}
+
+// A failed call keeps the connection while data is still on the wire.
+TEST_F(SingleStatementClaim, error_keeps_the_connection_with_data_on_the_wire) {
+    m_first.iPortalActive = 1;
+    m_first.iPortalSuspended = 1;
+    claimNew(&m_first);
+
+    releaseConnectionIfStatementDone(&m_first, SQL_ERROR);
+    EXPECT_EQ(owner(), &m_first) << "an error released a portal with rows left";
+
+    m_first.iPortalSuspended = 0;
+    releaseConnectionIfStatementDone(&m_first, SQL_ERROR);
+    EXPECT_EQ(owner(), nullptr);
+    m_first.iPortalActive = 0;
+}
+
+// A statement waiting for data-at-execution keeps the connection whatever a
+// call made in between returns: its execute finishes on SQLParamData.
+TEST_F(SingleStatementClaim, data_at_execution_keeps_the_connection) {
+    RS_DESC_REC dataAtExecParam{};
+    // An asynchronous execute leaves iStatus at RS_EXECUTE_STMT while it
+    // waits for data, so only the data-at-execution record is set.
+    m_first.iStatus = RS_EXECUTE_STMT;
+    m_first.pAPDRecDataAtExec = &dataAtExecParam;
+    claimNew(&m_first);
+
+    releaseConnectionIfStatementDone(&m_first, SQL_ERROR);
+    EXPECT_EQ(owner(), &m_first)
+        << "a failed call released a statement waiting for data-at-execution";
+    releaseConnectionIfStatementDone(&m_first, SQL_SUCCESS);
+    EXPECT_EQ(owner(), &m_first) << "a call with no result released it";
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, FALSE);
+    EXPECT_EQ(owner(), &m_first) << "a failed fetch released it";
+
+    // SQLParamData ends the sequence before iStatus is updated, so a stale
+    // RS_EXECUTE_STMT_NEED_DATA must not keep a row-count result's claim.
+    m_first.pAPDRecDataAtExec = nullptr;
+    m_first.iStatus = RS_EXECUTE_STMT_NEED_DATA;
+    releaseConnectionIfStatementDone(&m_first, SQL_SUCCESS);
+    EXPECT_EQ(owner(), nullptr)
+        << "the end of data-at-execution kept a row-count result's claim";
+    m_first.iStatus = RS_EXECUTE_STMT;
+}
+
+// A fetch error releases the connection when the fetch closed the portal it
+// started with. It keeps it while the portal is open, and for a cursor that
+// never had a portal, even with UseDeclareFetch on (a prepared SELECT does not
+// use one), since a conversion error leaves that cursor open.
+TEST_F(SingleStatementClaim, fetch_error_releases_a_closed_portal) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    current.pgResult = PQmakeEmptyPGresult(nullptr, PGRES_TUPLES_OK);
+    m_props.iUseDeclareFetch = 1;
+    claimNew(&m_first);
+    m_first.pResultHead = &current;
+
+    m_first.iPortalActive = 0;
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, FALSE);
+    EXPECT_EQ(owner(), &m_first) << "an error released a cursor that never had a portal";
+
+    m_first.iPortalActive = 1;
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, TRUE);
+    EXPECT_EQ(owner(), &m_first) << "an error released an open portal";
+
+    m_first.iPortalActive = 0;
+    releaseConnectionAfterFetch(&m_first, SQL_ERROR, TRUE);
+    EXPECT_EQ(owner(), nullptr) << "a portal the fetch closed kept the connection";
+
+    PQclear(current.pgResult);
+    m_props.iUseDeclareFetch = 0;
+}
+
+
+// SQLMoreResults needs the connection only to read the next result from the
+// wire. A later result already in memory, with or without columns, does not.
+TEST_F(SingleStatementClaim, more_results_needs_the_connection_only_for_the_wire) {
+    RS_RESULT_INFO current{nullptr, nullptr};
+    RS_RESULT_INFO rowCount{nullptr, nullptr};
+    RS_RESULT_INFO select{nullptr, nullptr};
+    current.iNumberOfCols = 1;
+    rowCount.iNumberOfCols = 0;
+    select.iNumberOfCols = 1;
+    m_first.pResultHead = &current;
+    // A streamed query whose next result is still on the wire.
+    m_props.iStreamingCursorRows = 1;
+    m_first.pCscStatementContext =
+        createCscStatementContext(&m_first, nullptr, nullptr, FALSE);
+    ASSERT_NE(m_first.pCscStatementContext, nullptr);
+
+    EXPECT_EQ(doesNextResultNeedConnection(&m_first), TRUE)
+        << "a next result on the wire did not need the connection";
+
+    current.pNext = &rowCount;
+    EXPECT_EQ(doesNextResultNeedConnection(&m_first), FALSE)
+        << "a row count in memory needed the connection";
+
+    rowCount.pNext = &select;
+    EXPECT_EQ(doesNextResultNeedConnection(&m_first), FALSE)
+        << "a later result with columns in memory needed the connection";
+
+    current.pNext = nullptr;
+    rowCount.pNext = nullptr;
+    setEndOfStreamingCursorQuery(m_first.pCscStatementContext, TRUE);
+    EXPECT_EQ(doesNextResultNeedConnection(&m_first), FALSE)
+        << "the end of a streamed batch needed the connection";
+
+    m_first.pCscStatementContext =
+        releaseCscStatementContext(m_first.pCscStatementContext);
+    m_props.iStreamingCursorRows = 0;
+}
+
+// SQLDisconnect frees the connection's statements and explicit descriptors.
+// An application linked to the driver directly that keeps those handles gets
+// SQL_INVALID_HANDLE from the free and diagnostic calls, without the driver
+// reading the freed memory. Handles that are still allocated, an implicit
+// descriptor included, keep working.
+TEST(StaleHandleAfterDisconnect, freed_statement_and_descriptor_are_invalid_handles) {
+    SQLHENV env{SQL_NULL_HENV};
+    SQLHDBC dbc{SQL_NULL_HDBC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env), SQL_SUCCESS);
+    ASSERT_EQ(SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)SQL_OV_ODBC3, 0), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc), SQL_SUCCESS);
+    SQLHSTMT stmt{SQL_NULL_HSTMT};
+    SQLHDESC desc{SQL_NULL_HDESC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc), SQL_SUCCESS);
+
+    ASSERT_EQ(SQLDisconnect(dbc), SQL_SUCCESS);
+
+    SQLCHAR state[6]{};
+    SQLINTEGER native{0};
+    SQLCHAR message[64]{};
+    SQLSMALLINT length{0};
+    EXPECT_EQ(SQLFreeStmt(stmt, SQL_CLOSE), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, 1, state, &native, message,
+                            sizeof(message), &length),
+              SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLGetDiagRec(SQL_HANDLE_DESC, desc, 1, state, &native, message,
+                            sizeof(message), &length),
+              SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_DESC, desc), SQL_INVALID_HANDLE);
+
+    SQLHSTMT live{SQL_NULL_HSTMT};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &live), SQL_SUCCESS);
+    SQLHDESC implicitDesc{SQL_NULL_HDESC};
+    ASSERT_EQ(SQLGetStmtAttr(live, SQL_ATTR_APP_ROW_DESC, &implicitDesc, 0, nullptr), SQL_SUCCESS);
+    EXPECT_EQ(SQLGetDiagRec(SQL_HANDLE_DESC, implicitDesc, 1, state, &native, message,
+                            sizeof(message), &length),
+              SQL_NO_DATA);
+    EXPECT_EQ(SQLFreeStmt(live, SQL_CLOSE), SQL_SUCCESS);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_STMT, live), SQL_SUCCESS);
+
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, env);
+}
+
+// A live handle passed with the wrong handle type returns SQL_INVALID_HANDLE:
+// the allocator can reuse a freed statement's address for a descriptor, so
+// the check is on the type as well as the address.
+TEST(StaleHandleAfterDisconnect, handle_of_another_type_is_an_invalid_handle) {
+    SQLHENV env{SQL_NULL_HENV};
+    SQLHDBC dbc{SQL_NULL_HDBC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env), SQL_SUCCESS);
+    ASSERT_EQ(SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)SQL_OV_ODBC3, 0), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc), SQL_SUCCESS);
+    SQLHSTMT stmt{SQL_NULL_HSTMT};
+    SQLHDESC desc{SQL_NULL_HDESC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc), SQL_SUCCESS);
+
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_DESC, stmt), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_STMT, desc), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeStmt(desc, SQL_CLOSE), SQL_INVALID_HANDLE);
+
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_SUCCESS);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_DESC, desc), SQL_SUCCESS);
+    SQLDisconnect(dbc);
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, env);
+}
+
+// With the API trace on, a failed call traces its diagnostics. For a handle
+// SQLDisconnect freed, neither that trace nor the ODBC 2.x SQLError reads it.
+TEST(StaleHandleAfterDisconnect, traced_calls_and_sqlerror_do_not_read_a_freed_handle) {
+    SQLHENV env{SQL_NULL_HENV};
+    SQLHDBC dbc{SQL_NULL_HDBC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env), SQL_SUCCESS);
+
+    // After the environment, which sets up logging from the driver's ini.
+    std::string const traceFile{"stale_handle_trace_test.log"};
+    RS_LOG_VARS logVars{};
+    logVars.iTraceLevel = 6;
+    snprintf(logVars.szTraceFile, sizeof(logVars.szTraceFile), "%s", traceFile.c_str());
+    logVars.isInitialized = 1;
+    initializeLoggingWithGlobalLogVars(&logVars);
+    ASSERT_TRUE(IS_TRACE_LEVEL_API_CALL()) << "the API trace is off, so the traced paths are not run";
+    ASSERT_EQ(SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)SQL_OV_ODBC3, 0), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc), SQL_SUCCESS);
+    SQLHSTMT stmt{SQL_NULL_HSTMT};
+    SQLHDESC desc{SQL_NULL_HDESC};
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt), SQL_SUCCESS);
+    ASSERT_EQ(SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc), SQL_SUCCESS);
+
+    ASSERT_EQ(SQLDisconnect(dbc), SQL_SUCCESS);
+
+    SQLCHAR state[6]{};
+    SQLINTEGER native{0};
+    SQLCHAR message[64]{};
+    SQLSMALLINT length{0};
+    SQLINTEGER number{0};
+    EXPECT_EQ(SQLFreeStmt(stmt, SQL_CLOSE), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLGetDiagRec(SQL_HANDLE_STMT, stmt, 1, state, &native, message,
+                            sizeof(message), &length),
+              SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLGetDiagField(SQL_HANDLE_DESC, desc, 1, SQL_DIAG_NATIVE, &number, 0, nullptr),
+              SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLError(env, dbc, stmt, state, &native, message, sizeof(message), &length),
+              SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_INVALID_HANDLE);
+    EXPECT_EQ(SQLFreeHandle(SQL_HANDLE_DESC, desc), SQL_INVALID_HANDLE);
+
+    shutdownLogging();
+    std::remove(traceFile.c_str());
+    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    SQLFreeHandle(SQL_HANDLE_ENV, env);
 }

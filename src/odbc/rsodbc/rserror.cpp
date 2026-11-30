@@ -72,6 +72,15 @@ SQLRETURN  SQL_API RsError::RS_SQLError(SQLHENV phenv,
     RS_ERROR_INFO *pError;
     RS_ENV_INFO *pEnv = NULL;
     
+    // SQLDisconnect frees a connection's statements and explicit descriptors,
+    // so a handle kept after it is not read. The trace of a failed call reads
+    // its diagnostics through here too.
+    if((phdesc != NULL && !isLiveHandle(phdesc, SQL_HANDLE_DESC))
+        || (phdesc == NULL && phstmt != NULL && !isLiveHandle(phstmt, SQL_HANDLE_STMT)))
+    {
+        return SQL_INVALID_HANDLE;
+    }
+
     // Check handle for getting error.
     if(phdesc != NULL)
     {
@@ -288,6 +297,14 @@ SQLRETURN  SQL_API RsError::RS_SQLGetDiagRec(SQLSMALLINT hHandleType,
     SQLHSTMT phstmt = NULL;
     SQLHDESC phdesc = NULL;
 
+    // SQLDisconnect frees a connection's statements and explicit descriptors,
+    // so a handle kept after it is not read.
+    if((hHandleType == SQL_HANDLE_STMT || hHandleType == SQL_HANDLE_DESC)
+        && !isLiveHandle(pHandle, hHandleType))
+    {
+        return SQL_INVALID_HANDLE;
+    }
+
     // Check for record number
     if(hRecNumber <= 0 || cbLen < 0)
         rc = SQL_ERROR;
@@ -480,6 +497,14 @@ SQLRETURN  SQL_API RsError::RS_SQLGetDiagField(SQLSMALLINT HandleType,
     RS_STMT_INFO *pStmt = NULL;
     RS_DESC_INFO *pDesc = NULL;
     int        iIsHeaderField;
+
+    // SQLDisconnect frees a connection's statements and explicit descriptors,
+    // so a handle kept after it is not read.
+    if((HandleType == SQL_HANDLE_STMT || HandleType == SQL_HANDLE_DESC)
+        && !isLiveHandle(Handle, HandleType))
+    {
+        return SQL_INVALID_HANDLE;
+    }
 
     // Check handle type
     if(HandleType == SQL_HANDLE_ENV)
@@ -894,7 +919,7 @@ SQLRETURN SQL_API SQLGetDiagFieldW(SQLSMALLINT     hHandleType,
                          : (SQLSMALLINT)(cbLen / sizeofSQLWCHAR());
 
     int iIsCharDiagIdentifier = isCharDiagIdentifier(hDiagIdentifier);
-    int iRetType;
+    int iRetType = SQL_C_CHAR;
 
     if(hHandleType == SQL_HANDLE_ENV)
         beginApiMutex(pHandle, NULL);

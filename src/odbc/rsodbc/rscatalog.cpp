@@ -529,6 +529,9 @@ SQLRETURN executeWithInternalStmt(RS_STMT_INFO* pStmt, Func operation, const cha
             const_cast<char*>(RsMetadataErrors::GENERAL_ERROR.c_str()),
             "Fail get intermediate result set",
             0, NULL);
+        // Free the internal statement, so no cursor of it is left on the
+        // connection.
+        RS_STMT_INFO::RS_SQLFreeStmt(internalStmt, SQL_DROP, TRUE);
         return rc;
     }
 
@@ -606,6 +609,13 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLTables(SQLHSTMT phstmt,
     }
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
+
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
 
 	if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4){
 		if (isEmptyString(pSchemaName) && isEmptyString(pTableName) && isSqlAllCatalogs(pCatalogName, cbCatalogName)) {
@@ -831,7 +841,7 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLTables(SQLHSTMT phstmt,
 		}
 
 		setCatalogQueryBuf(pStmt, szCatalogQuery);
-		rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+		rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
 		resetCatalogQueryFlag(pStmt);
 	}
 
@@ -984,6 +994,13 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLColumns(SQLHSTMT phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if (showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Parameter validation check
         std::string catalogName = {0};
@@ -1106,7 +1123,7 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLColumns(SQLHSTMT phstmt,
         }
 
         setCatalogQueryBuf(pStmt, szCatalogQuery);
-        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+        rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
         resetCatalogQueryFlag(pStmt);
     }
     return rc;
@@ -1284,6 +1301,12 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLStatistics(SQLHSTMT phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: gives back the claim validateStatementForCatalogFunction
+    // took, unless the result keeps it.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     char szCatalogQuery[MAX_CATALOG_QUERY_LEN];
 
     if(pTableName == NULL || cbTableName == SQL_NULL_DATA)
@@ -1296,7 +1319,7 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLStatistics(SQLHSTMT phstmt,
     rs_strncpy(szCatalogQuery, SQLSTATISTICS_QUERY_NO_RESULT, sizeof(szCatalogQuery));
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -1448,6 +1471,13 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLSpecialColumns(SQLHSTMT phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(pTableName == NULL || cbTableName == SQL_NULL_DATA) {
         rc = SQL_ERROR;
         RS_LOG_ERROR("RS_SQLSpecialColumns", "Table name parameter cannot be null");
@@ -1466,7 +1496,8 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLSpecialColumns(SQLHSTMT phstmt,
         if (hIdenType != SQL_BEST_ROWID && hIdenType != SQL_ROWVER) {
             RS_LOG_ERROR("SQLSpecialColumns", "Invalid IdentifierType value specified");
             addError(&pStmt->pErrorList, "HY097", "Invalid IdentifierType value specified", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Validate Scope
@@ -1475,14 +1506,16 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLSpecialColumns(SQLHSTMT phstmt,
             hScope != SQL_SCOPE_SESSION) {
             RS_LOG_ERROR("SQLSpecialColumns", "Invalid Scope value specified");
             addError(&pStmt->pErrorList, "HY098", "Invalid Scope value specified", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Validate Nullable
         if (hNullable != SQL_NO_NULLS && hNullable != SQL_NULLABLE) {
             RS_LOG_ERROR("SQLSpecialColumns", "Invalid Nullable value specified");
             addError(&pStmt->pErrorList, "HY099", "Invalid Nullable value specified", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Convert parameters to strings
@@ -1523,6 +1556,7 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLSpecialColumns(SQLHSTMT phstmt,
                     const_cast<char*>(RsMetadataErrors::GENERAL_ERROR.c_str()),
                     const_cast<char*>(errorMsg.c_str()),
                     0, NULL);
+                return rc;
             }
         }
 
@@ -1580,7 +1614,7 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLSpecialColumns(SQLHSTMT phstmt,
     }
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
     return rc;
@@ -1712,6 +1746,13 @@ SQLRETURN SQL_API RsCatalog::RS_SQLProcedureColumns(SQLHSTMT           phstmt,
     }
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
+
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
 
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Convert parameters to strings
@@ -2321,7 +2362,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLProcedureColumns(SQLHSTMT           phstmt,
 	rs_strncpy(szCatalogQuery, procedureColQuery.c_str(), sizeof(szCatalogQuery));
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -2455,6 +2496,13 @@ SQLRETURN SQL_API RsCatalog::RS_SQLProcedures(SQLHSTMT           phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Convert parameters to strings
         std::string catalogName = (isNullOrEmptyString(pCatalogName)) ? "" : char2String(pCatalogName);
@@ -2538,7 +2586,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLProcedures(SQLHSTMT           phstmt,
     addOrderByClause(szCatalogQuery,"PROCEDURE_SCHEM,PROCEDURE_NAME"); 
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -2681,12 +2729,20 @@ SQLRETURN SQL_API RsCatalog::RS_SQLForeignKeys(SQLHSTMT               phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Check if at least one table name is provided (either PK or FK)
         if((pPkTableName == NULL || cbPkTableName == SQL_NULL_DATA) && (pFkTableName == NULL || cbFkTableName == SQL_NULL_DATA)) {
             RS_LOG_ERROR("RS_SQLForeignKeys", "Either primary key table name or foreign key table name must be provided");
             addError(&pStmt->pErrorList, "HY009", "Invalid use of null pointer", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Convert parameters to strings
@@ -2773,7 +2829,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLForeignKeys(SQLHSTMT               phstmt,
     addOrderByClause(szCatalogQuery,"FKTABLE_SCHEM,FKTABLE_NAME,KEY_SEQ"); 
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -2929,12 +2985,20 @@ SQLRETURN SQL_API RsCatalog::RS_SQLPrimaryKeys(SQLHSTMT           phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Check if required parameter TableName is provided
         if(pTableName == NULL || cbTableName == SQL_NULL_DATA) {
             RS_LOG_ERROR("RS_SQLPrimaryKeys", "Table name parameter cannot be null or empty");
             addError(&pStmt->pErrorList, "HY009", "Invalid use of null pointer", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Convert parameters to string
@@ -3021,7 +3085,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLPrimaryKeys(SQLHSTMT           phstmt,
     addOrderByClause(szCatalogQuery,"TABLE_SCHEM,TABLE_NAME,KEY_SEQ"); // Difference than JDBC
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -3133,6 +3197,18 @@ SQLRETURN  SQL_API RsCatalog::RS_SQLGetTypeInfo(SQLHSTMT phstmt,
 
     // Clear error list
     pStmt->pErrorList = clearErrorList(pStmt->pErrorList);
+
+    // EnforceSingleStatement: the type list is a result with columns, so it
+    // claims the connection as the other catalog functions do, and gives it
+    // back unless its result keeps it.
+    int iNewClaim = FALSE;
+    if (!claimConnectionForStatement(pStmt, &iNewClaim)) {
+        addStatementInProgressError(pStmt);
+        return SQL_ERROR;
+    }
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
 
     int boolAsChar = RS_STMT_BOOLS_AS_CHAR(pStmt);
     int useUnicode = RS_STMT_USE_UNICODE(pStmt);
@@ -3381,12 +3457,20 @@ SQLRETURN SQL_API RsCatalog::RS_SQLColumnPrivileges(SQLHSTMT           phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Check if required parameter TableName is provided
         if(pTableName == NULL || cbTableName == SQL_NULL_DATA) {
             RS_LOG_ERROR("RS_SQLColumnPrivileges", "Table name parameter cannot be null or empty");
             addError(&pStmt->pErrorList, "HY009", "Invalid use of null pointer", 0, NULL);
-            return SQL_ERROR;
+            rc = SQL_ERROR;
+            return rc;
         }
 
         // Convert parameters to strings
@@ -3475,7 +3559,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLColumnPrivileges(SQLHSTMT           phstmt,
     addOrderByClause(szCatalogQuery,"TABLE_SCHEM,TABLE_NAME,COLUMN_NAME,PRIVILEGE"); 
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;
@@ -3606,6 +3690,13 @@ SQLRETURN SQL_API RsCatalog::RS_SQLTablePrivileges(SQLHSTMT           phstmt,
 
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
 
+    // EnforceSingleStatement: a catalog result with columns keeps the
+    // connection until it is fetched to the end or closed, as an execute's
+    // result does. Otherwise the call gives back any claim it took.
+    auto releaseIfDone = make_scope_exit([&]() noexcept {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    });
+
     if(showDiscoveryVersion(pStmt) >= MIN_SHOW_DISCOVERY_VERSION_V4) {
         // Convert parameters to strings
         std::string catalogName = (isNullOrEmptyString(pCatalogName)) ? "" : char2String(pCatalogName);
@@ -3683,7 +3774,7 @@ SQLRETURN SQL_API RsCatalog::RS_SQLTablePrivileges(SQLHSTMT           phstmt,
     addOrderByClause(szCatalogQuery,"TABLE_SCHEM,TABLE_NAME,PRIVILEGE"); 
 
     setCatalogQueryBuf(pStmt, szCatalogQuery);
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCatalogQuery, SQL_NTS, TRUE, FALSE, FALSE, TRUE, TRUE);
     resetCatalogQueryFlag(pStmt);
 
 	return rc;

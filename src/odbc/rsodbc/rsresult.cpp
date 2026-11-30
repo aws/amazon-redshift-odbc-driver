@@ -491,7 +491,12 @@ SQLRETURN  SQL_API SQLFetch(SQLHSTMT phstmt)
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetch(FUNC_CALL, 0, phstmt);
 
+    int const iHadPortal = VALID_HSTMT(phstmt) ? ((RS_STMT_INFO *)phstmt)->iPortalActive : FALSE;
     rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, SQL_FETCH_NEXT, 0);
+    if(VALID_HSTMT(phstmt))
+    {
+        releaseConnectionAfterFetch((RS_STMT_INFO *)phstmt, rc, iHadPortal);
+    }
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetch(FUNC_RETURN, rc, phstmt);
@@ -510,6 +515,7 @@ SQLRETURN SQL_API SQLMoreResults(SQLHSTMT    phstmt)
     SQLRETURN rc = SQL_SUCCESS;
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
     RS_RESULT_INFO *pResult;
+    int iNewClaim = FALSE;
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLMoreResults(FUNC_CALL, 0, phstmt);
@@ -532,6 +538,17 @@ SQLRETURN SQL_API SQLMoreResults(SQLHSTMT    phstmt)
         // Wait for next result, if any. 
         pgWaitForCscNextResult(pStmt->pCscStatementContext,pResult->pgResult, currentExecuteNumber);
 
+        // EnforceSingleStatement: claim the connection, as an execute does,
+        // when the next result is read from the wire. A result already in
+        // memory needs no claim.
+        if(doesNextResultNeedConnection(pStmt)
+            && !claimConnectionForStatement(pStmt, &iNewClaim))
+        {
+            rc = SQL_ERROR;
+            addStatementInProgressError(pStmt);
+            goto error;
+        }
+
         // Move to next Result; 
         pStmt->pResultHead = pStmt->pResultHead->pNext;
 
@@ -551,6 +568,10 @@ SQLRETURN SQL_API SQLMoreResults(SQLHSTMT    phstmt)
 			rc = libpqReadNextResultOfStreamingCursor(pStmt, pStmt->pCscStatementContext, pStmt->phdbc->pgConn, TRUE);
             if(rc == SQL_ERROR) {
                 RS_LOG_ERROR("STRIO", "Streaming cursor: failed to read next result set");
+                // Retire the dead stream, as SQLFetch's streaming read error
+                // does, so it stops counting as data on the wire and the
+                // error path below gives the connection back.
+                libpqSetEndOfStreamingCursorQuery(pStmt, TRUE);
                 goto error;
             }
 
@@ -586,6 +607,13 @@ SQLRETURN SQL_API SQLMoreResults(SQLHSTMT    phstmt)
 
 error:
 
+    // releaseConnectionIfStatementDone keeps the connection for a statement
+    // waiting for data-at-execution.
+    if(VALID_HSTMT(phstmt))
+    {
+        releaseConnectionIfStatementDone(pStmt, rc);
+    }
+
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLMoreResults(FUNC_RETURN, rc, phstmt);
 
@@ -608,6 +636,7 @@ SQLRETURN SQL_API SQLExtendedFetch(SQLHSTMT  phstmt,
     void *pSavRowsFetchedPtr = NULL;
     void *pSavRowStatusPtr = NULL;
     RS_ERROR_INFO *pSavedErrorList = NULL;
+    int iHadPortal = FALSE;
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLExtendedFetch(FUNC_CALL, 0, phstmt, hFetchOrientation, iFetchOffset, piRowCount, phRowStatus);
@@ -646,7 +675,12 @@ SQLRETURN SQL_API SQLExtendedFetch(SQLHSTMT  phstmt,
             goto error;
     }
 
+    iHadPortal = ((RS_STMT_INFO *)phstmt)->iPortalActive;
     rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, hFetchOrientation, iFetchOffset);
+    if(VALID_HSTMT(phstmt))
+    {
+        releaseConnectionAfterFetch((RS_STMT_INFO *)phstmt, rc, iHadPortal);
+    }
 
     // Save error state if fetch failed to prevent error list getting clear in
     // following internal API called
@@ -1565,7 +1599,12 @@ SQLRETURN  SQL_API SQLFetchScroll(SQLHSTMT phstmt,
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetchScroll(FUNC_CALL, 0, phstmt, hFetchOrientation, iFetchOffset);
 
+    int const iHadPortal = VALID_HSTMT(phstmt) ? ((RS_STMT_INFO *)phstmt)->iPortalActive : FALSE;
     rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, hFetchOrientation, iFetchOffset);
+    if(VALID_HSTMT(phstmt))
+    {
+        releaseConnectionAfterFetch((RS_STMT_INFO *)phstmt, rc, iHadPortal);
+    }
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetchScroll(FUNC_RETURN, rc, phstmt, hFetchOrientation, iFetchOffset);
@@ -1774,6 +1813,11 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
                                     // statement, which some applications never do.
                                     libpqSetEndOfStreamingCursorQuery(pStmt, TRUE);
 
+                                    // EnforceSingleStatement: nothing of this
+                                    // statement is left on the wire, so it
+                                    // gives the connection back.
+                                    releaseConnectionIfStatementDone(pStmt, SQL_ERROR);
+
                                     rc = SQL_ERROR;
                                     addCursorIOError(pStmt, pResult, "streaming cursor", "Streaming cursor read error", szSqlState);
                                     goto error;
@@ -1811,7 +1855,27 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
                                 rc = SQL_NO_DATA;
                         }
                         else
+                        {
                             rc = SQL_NO_DATA;
+                            // EnforceSingleStatement: the rows past the limit
+                            // are still on the wire; read them off so the
+                            // connection can be given back.
+                            if(finishResultAtRowLimit(pStmt, pResult))
+                            {
+                                // The stream failed while it was read off: the
+                                // result is gone, as after a failed batch read
+                                // above, so retire the stream and report it.
+                                pResult->pgResult = NULL;
+                                pResult->iNumberOfRowsInMem = 0;
+                                pqClearAsyncResult(pStmt->phdbc->pgConn);
+                                libpqSetEndOfStreamingCursorQuery(pStmt, TRUE);
+                                releaseConnectionIfStatementDone(pStmt, SQL_ERROR);
+
+                                rc = SQL_ERROR;
+                                addCursorIOError(pStmt, pResult, "streaming cursor", "Streaming cursor read error", "08S01");
+                                goto error;
+                            }
+                        }
                     }
                     else
                         rc = SQL_NO_DATA;
@@ -2102,6 +2166,13 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
             {
                 if(rc == SQL_NO_DATA)
                 {
+                    // The rowset can still return SQL_SUCCESS for the rows
+                    // it got, so the end of the result is recorded here.
+                    if(hFetchOrientation == SQL_FETCH_NEXT)
+                    {
+                        pResult->iFetchedToEnd = 1;
+                    }
+
                     // Put the row status of last row as SQL_ROW_NOROW
                     if(pStmt->pStmtAttr->iRetrieveData == SQL_RD_ON)
                     {
