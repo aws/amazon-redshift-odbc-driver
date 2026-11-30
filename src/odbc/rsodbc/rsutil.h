@@ -335,6 +335,7 @@ void removeStatement(RS_STMT_INFO *pStmt);
 void addResult(RS_STMT_INFO *pStmt, RS_RESULT_INFO *pResult);
 void addDescriptor(RS_CONN_INFO *pConn, RS_DESC_INFO *pDesc);
 void removeDescriptor(RS_DESC_INFO *pDesc);
+int isLiveHandle(void const *pHandle, SQLSMALLINT hHandleType);
 void addPrepare(RS_STMT_INFO *pStmt, RS_PREPARE_INFO *pPrepare);
 
 void clearBindColList(RS_DESC_INFO *pARD);
@@ -868,6 +869,15 @@ SQLRETURN rePrepareMultiInsertCommand(RS_STMT_INFO *pStmt, char *pszCmd);
 void checkAndSkipAllResultsOfStreamingCursor(RS_STMT_INFO *pStmt);
 void skipAllResultsOfStreamingRowsUsingConnection(RS_CONN_INFO *pConn);
 int doesAnyOtherStreamingCursorOpen(RS_CONN_INFO *pConn, RS_STMT_INFO *pStmt);
+int claimConnectionForStatement(RS_STMT_INFO *pStmt, int *pNewClaim);
+int isConnectionClaimedByOtherStatement(RS_STMT_INFO *pStmt);
+void releaseConnectionFromStatement(RS_STMT_INFO *pStmt);
+void releaseConnectionClaim(RS_CONN_INFO *pConn);
+void releaseConnectionIfStatementDone(RS_STMT_INFO *pStmt, SQLRETURN rc);
+void releaseConnectionAfterFetch(RS_STMT_INFO *pStmt, SQLRETURN rc, int iHadPortal);
+int finishResultAtRowLimit(RS_STMT_INFO *pStmt, RS_RESULT_INFO *pResult);
+int doesNextResultNeedConnection(RS_STMT_INFO *pStmt);
+void addStatementInProgressError(RS_STMT_INFO *pStmt);
 
 SQLRETURN getOneQueryVal(RS_CONN_INFO *pConn, char * pSqlCmd, char *pVarBuf, int iBufLen);
 int updateOutBindParametersValue(RS_STMT_INFO *pStmt);

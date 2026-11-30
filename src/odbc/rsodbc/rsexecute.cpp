@@ -49,6 +49,29 @@ SQLRETURN SQL_API SQLExecDirectW(SQLHSTMT   phstmt,
         pStmt->pErrorList = clearErrorList(pStmt->pErrorList);
     }
 
+    // EnforceSingleStatement: claim the connection before the statement's
+    // previous prepare is cleared, so a rejected call leaves it as it was. A
+    // NULL command still gets HY009. A poll of a running asynchronous
+    // execute is not claimed here: its execute thread reports how the
+    // execute ended (RS_SQLExecDirect).
+    int iNewClaim = FALSE;
+    if(pwCmd != NULL && !(pStmt->pExecThread)
+        && !claimConnectionForStatement(pStmt, &iNewClaim))
+    {
+        addStatementInProgressError(pStmt);
+        rc = SQL_ERROR;
+        return rc;
+    }
+
+    // A failed call gives back a claim it took, once the statement holds
+    // nothing on the connection.
+    auto releaseNewClaim = make_scope_exit([&]() noexcept {
+        if(iNewClaim && rc == SQL_ERROR)
+        {
+            releaseConnectionIfStatementDone(pStmt, rc);
+        }
+    });
+
     // Release previously allocated buf, if any
     releasePaStrBuf(pStmt->pCmdBuf);
     setParamMarkerCount(pStmt,0);
@@ -129,7 +152,7 @@ SQLRETURN SQL_API SQLExecDirectW(SQLHSTMT   phstmt,
         }
     }
 
-    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCmd, SQL_NTS, TRUE, FALSE, TRUE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, (SQLCHAR *)szCmd, SQL_NTS, TRUE, FALSE, TRUE, TRUE, TRUE);
 
     return rc;
 }
@@ -150,7 +173,7 @@ SQLRETURN  SQL_API SQLExecDirect(SQLHSTMT phstmt,
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLExecDirect(FUNC_CALL, 0, phstmt, pCmd, cbLen);
 
-    rc = RsExecute::RS_SQLExecDirect(phstmt, pCmd, cbLen, FALSE, FALSE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, pCmd, cbLen, FALSE, FALSE, FALSE, TRUE, TRUE);
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLExecDirect(FUNC_RETURN, rc, phstmt, pCmd, cbLen);
@@ -192,7 +215,8 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
                                     int iInternal,
                                     int executePrepared,
                                     int iSQLExecDirectW,
-                                    int iLockRequired)
+                                    int iLockRequired,
+                                    int iApplicationCall)
 {
     SQLRETURN rc = SQL_SUCCESS;
     RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
@@ -201,6 +225,10 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
     char *pLastBatchMultiInsertCmd = NULL;
 	RS_CONN_INFO *pConn = NULL;
 	int iApiLocked = FALSE;
+    int iNewClaim = FALSE;
+    int iResultsReset = FALSE;
+    int iRejected = FALSE;
+    int iCancelled = FALSE;
 
     if(!VALID_HSTMT(phstmt))
     {
@@ -225,6 +253,10 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
             // and the server returns error 57014 ("Query cancelled on user's request")
             // if the cancellation was successful
             if (pStmt->iStatus == RS_CANCEL_STMT) {
+                // The cancelled execute is over, so the error path below gives
+                // the connection back, after its rollback.
+                iCancelled = TRUE;
+
                 // Map PostgreSQL/Redshift server error 57014 to ODBC-compliant HY008
                 // Per ODBC spec: Canceled operations should return SQLSTATE HY008 (Operation canceled)
                 // Server returns: SQLSTATE 57014 (Query cancelled on user's request)
@@ -246,7 +278,10 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
         } else if (rc != SQL_STILL_EXECUTING) {
             waitAndFreeExecThread(pStmt, FALSE);
             if(!iPrepare)
+            {
+                releaseConnectionIfStatementDone(pStmt, rc);
                 return rc;
+            }
             else
             {
                 // Follow through for execute after prepare.
@@ -288,6 +323,18 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
         }
     }
 
+    // EnforceSingleStatement: an application call claims the connection before
+    // it uses libpq, as ODBC 1.x does. The driver's own queries never claim it.
+    // A poll of an asynchronous execute is not claimed, as in SQLExecDirectW.
+    if(iApplicationCall && !(pStmt->pExecThread)
+        && !claimConnectionForStatement(pStmt, &iNewClaim))
+    {
+        rc = SQL_ERROR;
+        iRejected = TRUE;
+        addStatementInProgressError(pStmt);
+        goto error;
+    }
+
 	if(libpqDoesAnyOtherStreamingCursorOpen(pStmt, TRUE))
 	{
 		// Error
@@ -298,6 +345,7 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
 
     // Release/reset previously executed stmt info
     makeItReadyForNewQueryExecution(pStmt, executePrepared, FALSE, !iSQLExecDirectW);
+    iResultsReset = TRUE;
 
     // Set implicit cursor name
     if(pStmt->szCursorName[0] == '\0' && !executePrepared)
@@ -365,6 +413,7 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
         goto error;
 
     pStmt->iStatus =  (rc == SQL_NEED_DATA) ? RS_EXECUTE_STMT_NEED_DATA : RS_EXECUTE_STMT;
+    releaseConnectionIfStatementDone(pStmt, rc);
 
 	if(pConn && (pConn->pConnectProps->iStreamingCursorRows > 0) && iApiLocked)
 	{
@@ -382,7 +431,10 @@ error:
 
     pszMultiInsertCmd = (char *)rs_free(pszMultiInsertCmd);
 
-    if(pStmt)
+    // An EnforceSingleStatement rejection sent nothing to the server, and the
+    // open transaction holds the work of the statement that has the
+    // connection, so it is not rolled back.
+    if(pStmt && !iRejected)
     {
         // Look for Rollback on error
         RS_CONN_INFO *pConn = pStmt->phdbc;
@@ -394,6 +446,15 @@ error:
             // Issue rollback command
           RsTransaction::RS_SQLTransact(NULL, (SQLHANDLE)pConn, SQL_ROLLBACK);
         }
+    }
+
+    // A failed execute holds nothing on the connection once its previous
+    // results are gone and its rollback has been sent; a cancelled execute
+    // likewise. An error before the reset, such as a NULL command, leaves an
+    // earlier open cursor, and its claim, as they were.
+    if(iCancelled || iResultsReset || iNewClaim)
+    {
+        releaseConnectionIfStatementDone(pStmt, rc);
     }
 
     return rc;
@@ -412,7 +473,7 @@ SQLRETURN  SQL_API SQLExecute(SQLHSTMT phstmt)
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLExecute(FUNC_CALL, 0, phstmt);
 
-    rc = RsExecute::RS_SQLExecDirect(phstmt, NULL, 0, FALSE, TRUE, FALSE, TRUE);
+    rc = RsExecute::RS_SQLExecDirect(phstmt, NULL, 0, FALSE, TRUE, FALSE, TRUE, TRUE);
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLExecute(FUNC_RETURN, rc, phstmt);
@@ -452,6 +513,7 @@ SQLRETURN  SQL_API SQLParamData(SQLHSTMT phstmt, SQLPOINTER *ppValue)
                 pStmt->pExecThread->iExecFromParamData = 0;
                 resetAndReleaseDataAtExec(pStmt);
                 waitAndFreeExecThread(pStmt, FALSE);
+                releaseConnectionIfStatementDone(pStmt, rc);
                 return rc;
             }
             else
@@ -494,6 +556,10 @@ SQLRETURN  SQL_API SQLParamData(SQLHSTMT phstmt, SQLPOINTER *ppValue)
 
                 if(rc != SQL_STILL_EXECUTING)
                     resetAndReleaseDataAtExec(pStmt);
+
+                // The statement kept the connection from the execute that
+                // returned SQL_NEED_DATA until now.
+                releaseConnectionIfStatementDone(pStmt, rc);
 
                 if(rc == SQL_ERROR)
                     goto error;
@@ -695,6 +761,7 @@ SQLRETURN  SQL_API SQLCancel(SQLHSTMT phstmt)
         // The APD (Application Parameter Descriptor) records remain intact, preserving
         // all parameter bindings including the SQL_DATA_AT_EXEC indicators
         pStmt->iStatus = wasPrepared ? RS_PREPARE_STMT : RS_ALLOCATE_STMT;
+        releaseConnectionFromStatement(pStmt);
 
         RS_LOG_DEBUG("SQLCancel", "Data-at-execution state reset - statement ready for re-execution");
         goto error;
@@ -731,6 +798,22 @@ SQLRETURN  SQL_API SQLCancel(SQLHSTMT phstmt)
         // - Network error prevented cancellation request from reaching server
         // libpqCancelQuery already added error diagnostics to pStmt->pErrorList
         RS_LOG_DEBUG("SQLCancel", "Cancellation failed - see libpqCancelQuery diagnostics");
+    }
+
+    // EnforceSingleStatement: with autocommit on, an asynchronous execute
+    // whose cancel the server accepted gives the connection back now, because
+    // the application may never poll the statement again. While its execute
+    // thread runs it holds hSemMultiStmt, so a sibling's query waits for it
+    // rather than sharing the wire. A cancel that failed leaves the execute,
+    // and any result it made, as it was, so the poll decides. With autocommit
+    // off, the poll that ends the execute may roll back its transaction, so
+    // the connection is given back there, after the rollback
+    // (RS_SQLExecDirect), and a sibling cannot do work that is rolled back.
+    if(pStmt->iStatus == RS_CANCEL_STMT && pStmt->pExecThread
+        && !(pStmt->phdbc && pStmt->phdbc->pConnAttr
+             && pStmt->phdbc->pConnAttr->iAutoCommit == SQL_AUTOCOMMIT_OFF))
+    {
+        releaseConnectionFromStatement(pStmt);
     }
 
     // Note: After successful cancellation, the connection remains valid and usable

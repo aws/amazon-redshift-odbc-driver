@@ -25,6 +25,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <atomic>
 #include <map>
 #include <unordered_map>
 #include <set>
@@ -382,6 +383,8 @@ public:
       phdescHead = NULL;
       hSemMultiStmt = NULL;
       hApiMutex = NULL;
+      pSingleStatementOwner = nullptr;
+      iFreeingForDisconnect = FALSE;
       iLastQueryTimeoutSetInServer = 0;
       pNext = NULL;
 
@@ -421,6 +424,15 @@ public:
 
     // Thread safe API mutex
     MUTEX_HANDLE hApiMutex; 
+
+    // The statement that has the connection for the EnforceSingleStatement
+    // option, or nullptr. Atomic, so a claim and a release take no lock.
+    std::atomic<RS_STMT_INFO *> pSingleStatementOwner;
+
+    // TRUE while SQLDisconnect frees the statements, so their prepared
+    // statements are not closed one by one: the server drops them at the end
+    // of the session.
+    int iFreeingForDisconnect;
 
     // Last query timeout set in the server
     int iLastQueryTimeoutSetInServer;
@@ -1229,6 +1241,7 @@ struct SHOWPROCEDURESFUNCTIONSResult {
 #define RS_USE_UNICODE                          "UseUnicode"
 #define RS_ENABLE_TABLE_TYPES                   "EnableTableTypes"
 #define RS_BOOLS_AS_CHAR                       "BoolsAsChar"
+#define RS_ENFORCE_SINGLE_STATEMENT            "EnforceSingleStatement"
 #define RS_USE_DECLARE_FETCH                   "UseDeclareFetch"
 // Connection property key for batch size (the DSN/connection-string key is "Fetch",
 // matching the parameter name used in connection strings).
@@ -1480,6 +1493,7 @@ public:
 	  iUseUnicode = 0;
 	  iEnableTableTypes = 1;
 	  iBoolsAsChar = 0;
+	  iEnforceSingleStatement = 0;
 	  iUseDeclareFetch = 0;
 	  iFetchSize = 0;
 
@@ -1692,6 +1706,7 @@ public:
 	int iUseUnicode; // Default is 0. 1 means report wide SQL types for character columns.
 	int iEnableTableTypes; // Default is 1. 0 means generalize table types to TABLE/VIEW.
 	int iBoolsAsChar; // Default is 0. 1 means report BOOLEAN as SQL_VARCHAR instead of SQL_BIT.
+	int iEnforceSingleStatement; // Default is 0. 1 means fail an execute while another statement on the connection is in progress.
 	// TODO: Wire these into the execution path. Currently parsed and stored but unused (no-op).
 	int iUseDeclareFetch; // Default is 0. 1 means enable batched DECLARE/FETCH (server-side cursor).
 	int iFetchSize;       // Batch size for FETCH when UseDeclareFetch=1. Default is 0 (driver picks default).
@@ -1882,6 +1897,7 @@ public:
       pIRDRecs = NULL;
 
       iPrevhCol = 0;
+      iFetchedToEnd = 0;
       pNext = NULL;
     }
 
@@ -1893,6 +1909,7 @@ public:
     int     iCurRow; // -1 means before cursor: 0..n-1 in cursor: >=n means after cursor.
     int     iRowOffset;    // Offset of row 0 in the actual resultset
     int     iRefCursorInResult; // 1 means result contains auto refcursor, 0 means no auto refcursor.
+    int     iFetchedToEnd; // 1 once a forward fetch reached the end of this result, or the driver read its only row itself (OUT parameters).
 
     // Record list as array
     struct _RS_DESC_REC *pIRDRecs; // IRD Records
@@ -2014,6 +2031,7 @@ int libpqIsTransactionIdle(RS_CONN_INFO *pConn);
 int libpqIsCommandInFlight(RS_CONN_INFO *pConn);
 SQLRETURN libpqExecuteTransactionCommand(RS_CONN_INFO *pConn, char *cmd, int iLockRequired);
 SQLRETURN libpqCancelQuery(RS_STMT_INFO *pStmt);
+void libpqWaitForCscThread(RS_CONN_INFO *pConn);
 
 SQLRETURN libpqExecuteDirectOrPrepared(RS_STMT_INFO *pStmt, char *pszCmd, int executePrepared);
 SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd, int executePrepared, int iCheckForRefCursor, int iLockRequired);

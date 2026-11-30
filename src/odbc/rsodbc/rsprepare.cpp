@@ -13,6 +13,57 @@
 
 /*====================================================================================================================================================*/
 
+/**
+ * @brief Runs RS_SQLPrepare for an application call. Under the
+ *        EnforceSingleStatement option the statement has the connection while
+ *        it prepares, and gives it back once the prepare is done, as ODBC 1.x
+ *        does, unless it still holds a result.
+ * @param phstmt The statement handle.
+ * @param pCmd The statement text.
+ * @param cbLen The length of pCmd, or SQL_NTS.
+ * @param iInternal Passed to RS_SQLPrepare.
+ * @param iSQLPrepareW Passed to RS_SQLPrepare.
+ * @return The RS_SQLPrepare result, or SQL_ERROR with one HY014 diagnostic if
+ *         another statement has the connection.
+ */
+static SQLRETURN prepareForApplication(SQLHSTMT phstmt, SQLCHAR *pCmd,
+                                       SQLINTEGER cbLen, int iInternal,
+                                       int iSQLPrepareW)
+{
+    RS_STMT_INFO *pStmt = (RS_STMT_INFO *)phstmt;
+    int iNewClaim = FALSE;
+    SQLRETURN rc;
+
+    // A NULL command reports HY009 whatever the claim state, as SQLPrepareW does.
+    if(pCmd != NULL && VALID_HSTMT(phstmt)
+        && !claimConnectionForStatement(pStmt, &iNewClaim))
+    {
+        addStatementInProgressError(pStmt);
+        return SQL_ERROR;
+    }
+
+    rc = RsPrepare::RS_SQLPrepare(phstmt, pCmd, cbLen, iInternal, iSQLPrepareW,
+                                  FALSE, TRUE);
+
+    if(VALID_HSTMT(phstmt) && rc != SQL_STILL_EXECUTING)
+    {
+        // A failed prepare gives back a claim this call took. A claim the
+        // statement already had, for an open cursor, stays.
+        if(iNewClaim && rc == SQL_ERROR)
+        {
+            releaseConnectionFromStatement(pStmt);
+        }
+        else
+        {
+            releaseConnectionIfStatementDone(pStmt, SQL_SUCCESS);
+        }
+    }
+
+    return rc;
+}
+
+/*====================================================================================================================================================*/
+
 //---------------------------------------------------------------------------------------------------------igarish
 // SQLPrepare prepares an SQL string for execution.
 //
@@ -25,7 +76,7 @@ SQLRETURN  SQL_API SQLPrepare(SQLHSTMT phstmt,
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLPrepare(FUNC_CALL, 0, phstmt, pCmd, cbLen);
 
-    rc = RsPrepare::RS_SQLPrepare(phstmt, pCmd, cbLen, FALSE, FALSE, FALSE, TRUE);
+    rc = prepareForApplication(phstmt, pCmd, cbLen, FALSE, FALSE);
 
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLPrepare(FUNC_RETURN, rc, phstmt, pCmd, cbLen);
@@ -65,6 +116,26 @@ SQLRETURN SQL_API SQLPrepareW(SQLHSTMT  phstmt,
 
     // Clear error list
     pStmt->pErrorList = clearErrorList(pStmt->pErrorList);
+
+    // EnforceSingleStatement: claim the connection before the statement's
+    // previous prepare is cleared, so a rejected call leaves it as it was. A
+    // NULL command still gets HY009.
+    int iNewClaim = FALSE;
+    if(pwCmd != NULL && !claimConnectionForStatement(pStmt, &iNewClaim))
+    {
+        addStatementInProgressError(pStmt);
+        rc = SQL_ERROR;
+        return rc;
+    }
+
+    // A failed prepare gives back a claim this call took, as
+    // prepareForApplication does. A claim the statement already had stays.
+    auto releaseNewClaim = make_scope_exit([&]() noexcept {
+        if(iNewClaim && rc == SQL_ERROR)
+        {
+            releaseConnectionFromStatement(pStmt);
+        }
+    });
 
     // Release previously allocated buf, if any
     releasePaStrBuf(pStmt->pCmdBuf);
@@ -163,8 +234,8 @@ SQLRETURN SQL_API SQLPrepareW(SQLHSTMT  phstmt,
         rc = SQL_ERROR;
         return rc;
     }
-    rc = RsPrepare::RS_SQLPrepare(phstmt, (SQLCHAR*)szCmd, (SQLINTEGER)strlen(szCmd),
-                                  TRUE, TRUE, FALSE, TRUE);
+    rc = prepareForApplication(phstmt, (SQLCHAR*)szCmd, (SQLINTEGER)strlen(szCmd),
+                               TRUE, TRUE);
 
     return rc;
 }
@@ -598,6 +669,7 @@ SQLRETURN  SQL_API RsPrepare::RS_SQLCloseCursor(RS_STMT_INFO *pStmt)
 
     releaseResults(pStmt);
     pStmt->iStatus = RS_CLOSE_STMT;
+    releaseConnectionFromStatement(pStmt);
 
     return rc;
 }

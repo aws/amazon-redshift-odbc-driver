@@ -34,6 +34,13 @@ TEST(DEFAULT_VALUE_TEST_SUITE, test_BoolsAsChar) {
 
 }
 
+TEST(DEFAULT_VALUE_TEST_SUITE, test_EnforceSingleStatement) {
+
+    RS_CONNECT_PROPS_INFO const obj;
+    EXPECT_TRUE(obj.iEnforceSingleStatement == 0);
+
+}
+
 TEST(DEFAULT_VALUE_TEST_SUITE, test_UseDeclareFetch) {
 
     RS_CONNECT_PROPS_INFO obj;
@@ -55,6 +62,61 @@ TEST(DEFAULT_VALUE_TEST_SUITE, test_FetchSize) {
 TEST(DEFAULT_VALUE_TEST_SUITE, test_RS_USE_DECLARE_FETCH_key) {
     EXPECT_STREQ(RS_USE_DECLARE_FETCH, "UseDeclareFetch");
 }
+
+TEST(DEFAULT_VALUE_TEST_SUITE, test_RS_ENFORCE_SINGLE_STATEMENT_key) {
+    // Spelled exactly as ODBC 1.x spells it, so a connection string or DSN
+    // carried over from 1.x keeps working.
+    EXPECT_STREQ(RS_ENFORCE_SINGLE_STATEMENT, "EnforceSingleStatement");
+}
+
+// A reused connection handle does not keep EnforceSingleStatement from its
+// previous connect: resetConnectProps runs at the start of every connect.
+TEST(DEFAULT_VALUE_TEST_SUITE, reset_connect_props_clears_EnforceSingleStatement) {
+    RS_ENV_INFO env;
+    RS_CONN_INFO conn(&env);
+    RS_CONNECT_PROPS_INFO props;
+    conn.pConnectProps = &props;
+    props.iEnforceSingleStatement = 1;
+
+    conn.resetConnectProps();
+
+    EXPECT_EQ(props.iEnforceSingleStatement, 0)
+        << "a reused handle kept EnforceSingleStatement from its last connect";
+}
+
+#ifndef WIN32
+// A DSN-less connection reads EnforceSingleStatement from the [DRIVER]
+// section of amazon.redshiftodbc.ini next to the driver, as it reads
+// UseDeclareFetch. Both 1 and TRUE turn it on, as in a connection string.
+TEST(DEFAULT_VALUE_TEST_SUITE, dsnless_connection_reads_EnforceSingleStatement_from_the_driver_ini) {
+    char *driverPath{getDriverPath()};
+    ASSERT_NE(driverPath, nullptr) << "the driver's folder is not known";
+    std::string const ini{std::string(driverPath) + PATH_SEPARATOR +
+                          RSODBC_INI_FILE};
+    free(driverPath);
+
+    for (char const *value : {"1", "TRUE"}) {
+        // "x" creates the file only if it does not exist, so the test never
+        // overwrites a real driver ini or one that another run is using.
+        FILE *out{std::fopen(ini.c_str(), "wx")};
+        ASSERT_NE(out, nullptr)
+            << "could not create the driver ini, or it already exists: " << ini;
+        auto removeIni = make_scope_exit([&ini]() noexcept {
+            std::remove(ini.c_str());
+        });
+        std::fprintf(out, "[%s]\n%s=%s\n", DRIVER_SECTION_NAME,
+                     RS_ENFORCE_SINGLE_STATEMENT, value);
+        std::fclose(out);
+
+        RS_CONNECT_PROPS_INFO props;
+        readCscOptionsForDsnlessConnection(&props);
+
+        EXPECT_EQ(props.iEnforceSingleStatement, 1)
+            << "the [DRIVER] EnforceSingleStatement=" << value
+            << " was not read from " << ini;
+    }
+}
+#endif
 
 TEST(DEFAULT_VALUE_TEST_SUITE, test_RS_FETCH_SIZE_key) {
     // RS_FETCH_SIZE is the connection property key name "Fetch"
@@ -800,6 +862,13 @@ TEST_F(UseDeclareFetchConnStringTest, EM_alias_is_recorded) {
     EXPECT_EQ(*pConn->pConnectProps->connEncryptionMethod, 1);
 }
 
+TEST_F(UseDeclareFetchConnStringTest, EnforceSingleStatement_is_read) {
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;EnforceSingleStatement=1;");
+    EXPECT_EQ(pConn->pConnectProps->iEnforceSingleStatement, 1);
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;EnforceSingleStatement=0;");
+    EXPECT_EQ(pConn->pConnectProps->iEnforceSingleStatement, 0);
+}
+
 // A typo still counts as a choice, like an unreadable SSLMode: default mode, strict.
 TEST_F(UseDeclareFetchConnStringTest, A_nonnumeric_EncryptionMethod_is_unreadable_and_strict) {
     parseConnStr("Driver=Amazon Redshift ODBC Driver;EncryptionMethod=abc;");
@@ -1215,6 +1284,14 @@ TEST_F(SslModeDsnTest, a_DSN_SSLMode_is_recorded) {
     EXPECT_STREQ(pConn->pConnectProps->szSslMode, "require");
     EXPECT_EQ(pConn->pConnectProps->iSslMismatchPolicy, PQ_SSL_MISMATCH_STRICT)
         << "A DSN naming the mode outright is the caller's choice";
+}
+
+TEST_F(SslModeDsnTest, a_DSN_EnforceSingleStatement_is_read) {
+    readDsn("essdsn",
+            "[essdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+            "Database=d\nEnforceSingleStatement=1\n");
+
+    EXPECT_EQ(pConn->pConnectProps->iEnforceSingleStatement, 1);
 }
 
 // DSNs made by older releases keep the mode they carry after an upgrade.

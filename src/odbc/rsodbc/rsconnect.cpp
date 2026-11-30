@@ -1834,6 +1834,60 @@ SQLRETURN SQL_API SQLBrowseConnectW(SQLHDBC      phdbc,
 
 /*====================================================================================================================================================*/
 
+/**
+ * @brief Cancels the asynchronous executes still running on a connection's
+ *        statements and waits for their threads, so no execute thread uses a
+ *        statement or the connection after SQLDisconnect frees them.
+ * @param pConn The connection; it must be valid.
+ */
+static void stopAsyncExecutes(RS_CONN_INFO *pConn)
+{
+    // Cancel every running execute before waiting for any, so one query that
+    // a cancel does not stop does not hold back the other cancels.
+    for(RS_STMT_INFO *curr = pConn->phstmtHead; curr != nullptr; curr = curr->pNext)
+    {
+        if(curr->pExecThread != nullptr
+            && checkExecutingThread(curr) == SQL_STILL_EXECUTING)
+        {
+            libpqCancelQuery(curr);
+        }
+    }
+
+    // A query that its cancel did not stop runs to its end before its thread
+    // is joined.
+    for(RS_STMT_INFO *curr = pConn->phstmtHead; curr != nullptr; curr = curr->pNext)
+    {
+        waitAndFreeExecThread(curr, TRUE);
+    }
+}
+
+/*====================================================================================================================================================*/
+
+/**
+ * @brief Frees a connection's statements and explicit descriptors.
+ *        SQLDisconnect calls it before it closes the connection. SQLFreeConnect
+ *        calls it too, for an application that frees the handle without
+ *        calling SQLDisconnect first.
+ * @param pConn The connection; it must be valid.
+ */
+static void freeStatementsAndDescriptors(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *curr = pConn->phstmtHead;
+
+    while(curr != nullptr)
+    {
+        RS_STMT_INFO *next = curr->pNext;
+
+        RS_STMT_INFO::RS_SQLFreeStmt(curr, SQL_DROP, TRUE);
+
+        curr = next;
+    }
+
+    pConn->phdescHead = releaseExplicitDescs(pConn->phdescHead);
+}
+
+/*====================================================================================================================================================*/
+
 //---------------------------------------------------------------------------------------------------------igarish
 // SQLDisconnect closes the connection associated with a specific connection handle.
 //
@@ -1858,6 +1912,17 @@ SQLRETURN  SQL_API SQLDisconnect(SQLHDBC phdbc)
         // Clear error list
         pConn->pErrorList = clearErrorList(pConn->pErrorList);
 
+        stopAsyncExecutes(pConn);
+
+        // Free the statements the application left allocated, as the ODBC
+        // spec requires, while the connection their results use is open. The
+        // client-side cursor thread reads a statement's results, so it must
+        // be done first.
+        libpqWaitForCscThread(pConn);
+        pConn->iFreeingForDisconnect = TRUE;
+        freeStatementsAndDescriptors(pConn);
+        pConn->iFreeingForDisconnect = FALSE;
+
         if(pConn->isConnectionOpen())
         {
             libpqDisconnect(pConn);
@@ -1873,6 +1938,10 @@ SQLRETURN  SQL_API SQLDisconnect(SQLHDBC phdbc)
             finishLogChange(phdbc, SQL_ERROR);
         }
         pConn->iBrowseIteration = 0;
+
+        // No statement keeps the EnforceSingleStatement claim across a
+        // disconnect, so a reused handle starts unclaimed.
+        releaseConnectionClaim(pConn);
     }
 
 error:
@@ -1927,7 +1996,6 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLFreeConnect(SQLHDBC phdbc)
     else
     {
         RS_CONN_INFO *pConn = (RS_CONN_INFO *)phdbc;
-        RS_STMT_INFO *curr;
 
         // Clear error list
         pConn->pErrorList = clearErrorList(pConn->pErrorList);
@@ -1938,16 +2006,8 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLFreeConnect(SQLHDBC phdbc)
             finishLogChange(phdbc, SQL_ERROR);
         }
 
-        // close/free statement
-        curr = pConn->phstmtHead;
-        while(curr != NULL)
-        {
-            RS_STMT_INFO *next = curr->pNext;
-
-            RS_STMT_INFO::RS_SQLFreeStmt(curr, SQL_DROP, TRUE);
-
-            curr = next;
-        }
+        // Usually SQLDisconnect has already freed them.
+        freeStatementsAndDescriptors(pConn);
 
         libpqFreeConnect(pConn);
 
@@ -1992,9 +2052,6 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLFreeConnect(SQLHDBC phdbc)
         // Release cmd buffer
         releasePaStrBuf(pConn->pCmdBuf);
         pConn->pCmdBuf = (struct _RS_STR_BUF *)rs_free(pConn->pCmdBuf);
-
-        // Release explicit HDESC
-        pConn->phdescHead = releaseExplicitDescs(pConn->phdescHead);
 
         // Delete API mutex
         rsDestroyMutex(pConn->hApiMutex);
@@ -2193,6 +2250,19 @@ SQLRETURN  SQL_API SQLFreeHandle(SQLSMALLINT hHandleType,
     SQLRETURN       rc;
     RS_ENV_INFO *pEnv = NULL;
     RS_CONN_INFO  *pConn = NULL;
+
+    // SQLDisconnect frees a connection's statements and explicit descriptors,
+    // so a handle kept after it is not read.
+    if((hHandleType == SQL_HANDLE_STMT || hHandleType == SQL_HANDLE_DESC)
+        && !isLiveHandle(pHandle, hHandleType))
+    {
+        if(IS_TRACE_LEVEL_API_CALL())
+        {
+            TraceSQLFreeHandle(FUNC_CALL, 0, hHandleType, pHandle);
+            TraceSQLFreeHandle(FUNC_RETURN, SQL_INVALID_HANDLE, hHandleType, pHandle);
+        }
+        return SQL_INVALID_HANDLE;
+    }
 
     if(hHandleType == SQL_HANDLE_ENV)
         beginApiMutex(NULL, NULL);
@@ -2418,7 +2488,20 @@ SQLRETURN  SQL_API SQLFreeStmt(SQLHSTMT phstmt,
                                SQLUSMALLINT uhOption)
 {
     SQLRETURN rc;
-    RS_CONN_INFO  *pConn = (phstmt) ? ((RS_STMT_INFO *)phstmt)->phdbc : NULL;
+
+    // SQLDisconnect frees a connection's statements, so a handle kept after
+    // it is not read.
+    if(!isLiveHandle(phstmt, SQL_HANDLE_STMT))
+    {
+        if(IS_TRACE_LEVEL_API_CALL())
+        {
+            TraceSQLFreeStmt(FUNC_CALL, 0, phstmt, uhOption);
+            TraceSQLFreeStmt(FUNC_RETURN, SQL_INVALID_HANDLE, phstmt, uhOption);
+        }
+        return SQL_INVALID_HANDLE;
+    }
+
+    RS_CONN_INFO  *pConn = ((RS_STMT_INFO *)phstmt)->phdbc;
 
     beginApiMutex(NULL, pConn);
 
@@ -3037,6 +3120,9 @@ int RS_CONN_INFO::parseConnectString(char *szConnStrIn, size_t cbConnStrIn, int 
         } else if (_stricmp(pname, RS_BOOLS_AS_CHAR) == 0) {
 						bool bVal = convertToBoolVal(pval);
 						pConnectProps->iBoolsAsChar = (bVal) ? 1 : 0;
+        } else if (_stricmp(pname, RS_ENFORCE_SINGLE_STATEMENT) == 0) {
+						bool bVal = convertToBoolVal(pval);
+						pConnectProps->iEnforceSingleStatement = (bVal) ? 1 : 0;
         } else if (_stricmp(pname, RS_USE_DECLARE_FETCH) == 0 ||
                    _stricmp(pname, "UDF") == 0) {
 						bool bVal = convertToBoolVal(pval);
@@ -3383,6 +3469,8 @@ void RS_CONN_INFO::resetConnectProps()
 //    pConnectProps->iEnableDescribeParam = 1;
 //    pConnectProps->iExtendedColumnMetaData = 1;
     pConnectProps->iApplicationUsingThreads = 1;
+    // A reused handle must not keep a previous connect's EnforceSingleStatement.
+    pConnectProps->iEnforceSingleStatement = 0;
     pConnectProps->iFetchRefCursor = 1;
     pConnectProps->iTransactionErrorBehavior = 1;
     pConnectProps->iConnectionRetryCount = 0;
@@ -4056,6 +4144,19 @@ void RS_CONN_INFO::readMoreConnectPropsFromRegistry(int readUser)
         }
         RS_LOG_TRACE("RSCNN", "BoolsAsChar after DSN read: %d (DSN key present: %s)",
                      pConnectProps->iBoolsAsChar, (temp[0] != '\0') ? "yes" : "no");
+
+        // Read EnforceSingleStatement
+        // If user didn't include EnforceSingleStatement flag in dsn, use default value
+        RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_ENFORCE_SINGLE_STATEMENT,
+                                    "", temp, MAX_IAM_BUF_VAL, ODBC_INI);
+        if (temp[0] != '\0') {
+            bVal = (pConnectProps->iEnforceSingleStatement == 1);
+            RS_CONN_INFO::readBoolValFromDsn(pConnectProps->szDSN,
+                                            RS_ENFORCE_SINGLE_STATEMENT, &bVal);
+            pConnectProps->iEnforceSingleStatement = (bVal) ? 1 : 0;
+        }
+        RS_LOG_TRACE("RSCNN", "EnforceSingleStatement after DSN read: %d (DSN key present: %s)",
+                     pConnectProps->iEnforceSingleStatement, (temp[0] != '\0') ? "yes" : "no");
 
         // Read UseDeclareFetch
         RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_USE_DECLARE_FETCH,

@@ -1114,6 +1114,21 @@ void libpqDisconnect(RS_CONN_INFO *pConn)
 
 /*====================================================================================================================================================*/
 
+/**
+ * @brief Waits for the connection's client-side cursor thread to read the rest
+ *        of its query's results, if it is still reading.
+ * @param pConn The connection; it must be valid.
+ */
+void libpqWaitForCscThread(RS_CONN_INFO *pConn)
+{
+    if(pConn->pgConn != NULL)
+    {
+        pgWaitForCscThreadToFinish(pConn->pgConn, FALSE);
+    }
+}
+
+/*====================================================================================================================================================*/
+
 //---------------------------------------------------------------------------------------------------------igarish
 // Release libpq resources.
 //
@@ -3040,7 +3055,8 @@ SQLRETURN libpqClosePreparedStatement(RS_STMT_INFO *pStmt, int iLockRequired,
     int fail = FALSE;
     RS_CONN_INFO *pConn = pStmt->phdbc;
 
-    if(pStmt->pPrepareHead && (calledFromDrop || pStmt->iStatus != RS_CANCEL_STMT))
+    if(pStmt->pPrepareHead && (calledFromDrop || pStmt->iStatus != RS_CANCEL_STMT)
+        && !pConn->iFreeingForDisconnect)
     {
         PGresult *pgResult;
 

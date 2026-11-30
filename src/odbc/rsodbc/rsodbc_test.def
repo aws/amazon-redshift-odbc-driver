@@ -451,6 +451,18 @@ EXPORTS
 	PQsocket
 	PQstatus
 	PQerrorMessage
+	; EnforceSingleStatement predicates (C linkage, undecorated)
+	claimConnectionForStatement
+	doesNextResultNeedConnection
+	isConnectionClaimedByOtherStatement
+	releaseConnectionFromStatement
+	releaseConnectionClaim
+	releaseConnectionIfStatementDone
+	releaseConnectionAfterFetch
+	; Streaming cursor state, for the EnforceSingleStatement tests
+	createCscStatementContext
+	releaseCscStatementContext
+	setEndOfStreamingCursorQuery
 
 	; === TLS policy test exports (tls_policy_test.cpp) ===
 	; getDriverPath(): C linkage, undecorated. rsfake::BuiltInRootExtension uses it to find the built-in root.crt.

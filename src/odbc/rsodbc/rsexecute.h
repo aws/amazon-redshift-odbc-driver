@@ -24,7 +24,8 @@ class RsExecute {
                                         int iInternal,
                                         int executePrepared,
                                         int iSQLExecDirectW,
-                                        int iLockRequired);
+                                        int iLockRequired,
+                                        int iApplicationCall);
 
     static SQLRETURN SQL_API RS_SQLNativeSql(SQLHDBC   phdbc,
                                         SQLCHAR*    szSqlStrIn,

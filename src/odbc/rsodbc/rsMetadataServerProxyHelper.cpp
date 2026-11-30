@@ -105,7 +105,7 @@ namespace RsMetadataServerProxyHelpers {
         //     parameters, e.g. SHOW DATABASES.
         // Neither path creates a named prepared plan.
         rc = RsExecute::RS_SQLExecDirect(m_stmt, (SQLCHAR *)query.c_str(), SQL_NTS,
-                                         FALSE, FALSE, FALSE, TRUE);
+                                         FALSE, FALSE, FALSE, TRUE, FALSE);
         if (!SQL_SUCCEEDED(rc)) {
             std::string errorDetails = getErrorMessage(m_stmt);
             RS_LOG_ERROR("prepareBindAndExecuteQuery",

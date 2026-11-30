@@ -282,6 +282,7 @@
 #define IDC_USE_DECLARE_FETCH           1301
 #define IDC_CACHE_SIZE_STATIC           1302
 #define IDC_EDIT_CACHE_SIZE             1303
+#define IDC_ENFORCE_SINGLE_STATEMENT    1304
 
 // Next default values for new objects
 //
