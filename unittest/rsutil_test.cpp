@@ -552,6 +552,43 @@ static std::u16string extractSQLWCHARString(const SQLWCHAR* buf, size_t cbLenByt
     return out;
 }
 
+// The Unicode width is process-configurable, so copyWStrDataBigLen must resolve
+// it for each invocation rather than caching it across calls.
+TEST(RSUTIL, CopyWStrDataBigLenResolvesUnicodeWidthPerInvocation) {
+    struct UnicodeTypeRestore {
+        explicit UnicodeTypeRestore(int value) : saved(value) {}
+        ~UnicodeTypeRestore() { tls_unicode_ref() = saved; }
+        int saved;
+    } restore(tls_unicode_ref());
+
+    const char *src = "A";
+    SQLLEN offset = 0;
+    SQLLEN lenInd = -1;
+
+    SQLWCHAR utf16Dest[2] = {0};
+    tls_unicode_ref() = SQL_DD_CP_UTF16;
+    EXPECT_EQ(copyWStrDataBigLen(nullptr, src, SQL_NTS, utf16Dest,
+                                 2 * sizeof(char16_t), &offset, &lenInd),
+              SQL_SUCCESS);
+    EXPECT_EQ(lenInd, (SQLLEN)sizeof(char16_t));
+    EXPECT_EQ(extractSQLWCHARString(utf16Dest), u"A");
+
+#ifndef WIN32
+    SQLWCHAR utf32Dest[4] = {0};
+    offset = 0;
+    lenInd = -1;
+    tls_unicode_ref() = SQL_DD_CP_UTF32;
+    EXPECT_EQ(copyWStrDataBigLen(nullptr, src, SQL_NTS, utf32Dest,
+                                 2 * sizeof(char32_t), &offset, &lenInd),
+              SQL_SUCCESS);
+    EXPECT_EQ(lenInd, (SQLLEN)sizeof(char32_t));
+    EXPECT_EQ(extractSQLWCHARString(utf32Dest), u"A");
+#else
+    // Windows ODBC fixes SQLWCHAR at UTF-16 width; UTF-32 is the iODBC path.
+    EXPECT_EQ(sizeofSQLWCHAR(SQL_DD_CP_UTF16), sizeof(char16_t));
+#endif
+}
+
 // Tests that copyWStrDataBigLen correctly handles zero-length input strings
 TEST_P(CopyWStrDataBigLenTest, ZeroLengthInput) {
     char src[] = ""; // 0-length UTF-8
@@ -909,6 +946,19 @@ TEST_P(CopyWStrDataBigLenTest, ODBC_ZeroBufferSize_ShouldReturnInfo) {
     EXPECT_EQ(dest[0], (SQLWCHAR)0xFFFF); // Buffer should be untouched
 }
 
+// Test: Zero-size buffer without a sequential-fetch offset still reports truncation
+TEST_P(CopyWStrDataBigLenTest, ODBC_ZeroBufferSizeNoOffset_ShouldReturnInfo) {
+    const char *src = "ABC";
+    SQLWCHAR dest[1] = {0xFFFF};
+    SQLLEN lenInd = -1;
+
+    auto rc = copyWStrDataBigLen(nullptr, src, SQL_NTS, dest, 0, nullptr, &lenInd);
+
+    EXPECT_EQ(rc, SQL_SUCCESS_WITH_INFO);
+    EXPECT_EQ(lenInd, 3 * sizeofSQLWCHAR()); // Indicates how much data is available
+    EXPECT_EQ(dest[0], (SQLWCHAR)0xFFFF); // Buffer should be untouched
+}
+
 // Test: Buffer can only hold null terminator (1 SQLWCHAR) but data exists
 TEST_P(CopyWStrDataBigLenTest, ODBC_BufferOnlyForNull_ShouldReturnInfo) {
     const char *src = "ABC";
@@ -1210,17 +1260,165 @@ TEST_P(CopyWStrDataBigLenTest, InvalidUTF8_ShouldError) {
     EXPECT_EQ(off, 0);
 }
 
-// Surrogate boundary split (UTF-16 only) - DISABLED: unclear expectations
-// The function handles characters, not code units, so surrogates are handled correctly
-TEST_P(CopyWStrDataBigLenTest, DISABLED_UTF16_SurrogateSplit_Sequential) {
-    if (sizeofSQLWCHAR() != 2) GTEST_SKIP();
-    const char* src = "A🙂B"; // includes surrogate pair in UTF-16
-    SQLWCHAR dest[2] = {0}; // capacity 1 char + NUL
-    SQLLEN ind=-1, off=0;
-    auto rc1 = copyWStrDataBigLen(nullptr, src, SQL_NTS, dest, 2 * sizeofSQLWCHAR(), &off, &ind);
-    EXPECT_EQ(rc1, SQL_SUCCESS_WITH_INFO);
-    auto rc2 = copyWStrDataBigLen(nullptr, src, SQL_NTS, dest, 2 * sizeofSQLWCHAR(), &off, &ind);
-    EXPECT_TRUE(rc2 == SQL_SUCCESS_WITH_INFO || rc2 == SQL_SUCCESS);
+// Surrogate pair split across sequential fetches (UTF-16): pieces are code
+// units, so a one-unit buffer returns the high and low surrogates in separate
+// calls, and the pieces join back to the full value.
+TEST_P(CopyWStrDataBigLenTest, UTF16_SurrogateSplit_Sequential) {
+    if (GetParam() != SQL_DD_CP_UTF16) {
+        GTEST_SKIP();
+    }
+    const char *src = "A\xF0\x9F\x99\x82" "B"; // U+1F642 is a surrogate pair
+    const uint16_t expected[] = {0x0041, 0xD83D, 0xDE42, 0x0042};
+    SQLLEN ind = -1;
+    SQLLEN off = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        uint16_t dest[2] = {0xAAAA, 0xAAAA}; // one unit + terminator
+        SQLRETURN rc = copyWStrDataBigLen(nullptr, src, SQL_NTS,
+                                          (SQLWCHAR *)dest, sizeof(dest),
+                                          &off, &ind);
+        EXPECT_EQ(rc, i < 3 ? SQL_SUCCESS_WITH_INFO : SQL_SUCCESS);
+        EXPECT_EQ(ind, (SQLLEN)((4 - i) * sizeof(uint16_t)));
+        EXPECT_EQ(dest[0], expected[i]);
+        EXPECT_EQ(dest[1], (uint16_t)0);
+        EXPECT_EQ(off, i < 3 ? (SQLLEN)(i + 1) : (SQLLEN)0);
+    }
+}
+
+// Boundary-size inputs. In UTF-32 mode copyWStrDataBigLen converts a value into
+// a 256-unit stack buffer when the value and its terminator fit (up to 255
+// bytes), and into a heap buffer otherwise. 255 is the last size that fits, 256
+// and 257 are the first two that do not, and 4096 bytes is a long value that a
+// sequential read returns in many pieces. Each size is checked as ASCII text
+// and as two-byte text ("é", U+00E9), in UTF-16 and UTF-32 mode.
+struct BoundaryValue {
+    std::string utf8;        // source bytes
+    std::u16string expected; // expected code units after conversion
+};
+
+// Builds a value of exactly 'bytes' UTF-8 bytes. Two-byte text starts with one
+// ASCII 'x' when 'bytes' is odd so the total is exact.
+static BoundaryValue makeBoundaryValue(size_t bytes, bool twoByte) {
+    BoundaryValue v;
+    if (!twoByte) {
+        for (size_t i = 0; i < bytes; ++i) {
+            const char c = (char)('a' + (i % 26));
+            v.utf8.push_back(c);
+            v.expected.push_back((char16_t)c);
+        }
+        return v;
+    }
+    if (bytes % 2 == 1) {
+        v.utf8.push_back('x');
+        v.expected.push_back(u'x');
+    }
+    while (v.utf8.size() < bytes) {
+        v.utf8 += "\xC3\xA9";
+        v.expected.push_back(u'\u00E9');
+    }
+    return v;
+}
+
+static const size_t kBoundarySizes[] = {255, 256, 257, 4096};
+
+// The whole value fits in one call: SQL_SUCCESS, full length indicator, exact
+// content, terminator written and offset reset.
+TEST_P(CopyWStrDataBigLenTest, BoundarySizes_FullRead) {
+    const size_t w = sizeofSQLWCHAR();
+    for (const size_t bytes : kBoundarySizes) {
+        for (const bool twoByte : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "bytes=" << bytes << " twoByte=" << twoByte);
+            const BoundaryValue v = makeBoundaryValue(bytes, twoByte);
+            const size_t units = v.expected.size();
+            std::vector<uint32_t> storage(units + 2, 0xAAAAAAAAu);
+            SQLWCHAR *dest = (SQLWCHAR *)storage.data();
+            const SQLLEN cbLen = (SQLLEN)((units + 1) * w);
+            SQLLEN ind = -1;
+            SQLLEN off = 0;
+
+            const SQLRETURN rc = copyWStrDataBigLen(
+                nullptr, v.utf8.data(), (SQLINTEGER)v.utf8.size(), dest,
+                cbLen, &off, &ind);
+
+            EXPECT_EQ(rc, SQL_SUCCESS);
+            EXPECT_EQ(ind, (SQLLEN)(units * w));
+            EXPECT_EQ(off, 0);
+            EXPECT_EQ(extractSQLWCHARString(dest, cbLen), v.expected);
+            uint32_t terminator = 0xFFFFFFFFu;
+            std::memcpy(&terminator, (const char *)dest + units * w, w);
+            EXPECT_EQ(terminator & (w == 2 ? 0xFFFFu : 0xFFFFFFFFu), 0u);
+        }
+    }
+}
+
+// The buffer is one unit too small, without sequential tracking: the prefix is
+// returned with a terminator, SQL_SUCCESS_WITH_INFO and the full length.
+TEST_P(CopyWStrDataBigLenTest, BoundarySizes_Truncated) {
+    const size_t w = sizeofSQLWCHAR();
+    for (const size_t bytes : kBoundarySizes) {
+        for (const bool twoByte : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "bytes=" << bytes << " twoByte=" << twoByte);
+            const BoundaryValue v = makeBoundaryValue(bytes, twoByte);
+            const size_t units = v.expected.size();
+            std::vector<uint32_t> storage(units + 2, 0xAAAAAAAAu);
+            SQLWCHAR *dest = (SQLWCHAR *)storage.data();
+            const SQLLEN cbLen = (SQLLEN)(units * w); // room for units - 1
+            SQLLEN ind = -1;
+
+            const SQLRETURN rc = copyWStrDataBigLen(
+                nullptr, v.utf8.data(), (SQLINTEGER)v.utf8.size(), dest,
+                cbLen, nullptr, &ind);
+
+            EXPECT_EQ(rc, SQL_SUCCESS_WITH_INFO);
+            EXPECT_EQ(ind, (SQLLEN)(units * w));
+            EXPECT_EQ(extractSQLWCHARString(dest, cbLen),
+                      v.expected.substr(0, units - 1));
+        }
+    }
+}
+
+// The value is read in pieces of 100 units: every call reports the remaining
+// length, the offset advances, and the pieces join back to the exact value.
+TEST_P(CopyWStrDataBigLenTest, BoundarySizes_SequentialPieces) {
+    const size_t w = sizeofSQLWCHAR();
+    const size_t pieceUnits = 100;
+    for (const size_t bytes : kBoundarySizes) {
+        for (const bool twoByte : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "bytes=" << bytes << " twoByte=" << twoByte);
+            const BoundaryValue v = makeBoundaryValue(bytes, twoByte);
+            const size_t units = v.expected.size();
+            const SQLLEN cbLen = (SQLLEN)((pieceUnits + 1) * w);
+            std::u16string joined;
+            SQLLEN off = 0;
+            SQLRETURN rc = SQL_SUCCESS_WITH_INFO;
+            size_t calls = 0;
+
+            while (rc == SQL_SUCCESS_WITH_INFO && calls <= units) {
+                std::vector<uint32_t> storage(pieceUnits + 2, 0xAAAAAAAAu);
+                SQLWCHAR *dest = (SQLWCHAR *)storage.data();
+                SQLLEN ind = -1;
+                const size_t remaining = units - joined.size();
+
+                rc = copyWStrDataBigLen(nullptr, v.utf8.data(),
+                                        (SQLINTEGER)v.utf8.size(), dest,
+                                        cbLen, &off, &ind);
+                ++calls;
+
+                EXPECT_EQ(ind, (SQLLEN)(remaining * w));
+                joined += extractSQLWCHARString(dest, cbLen);
+                if (rc == SQL_SUCCESS_WITH_INFO) {
+                    EXPECT_EQ(off, (SQLLEN)joined.size());
+                }
+            }
+
+            EXPECT_EQ(rc, SQL_SUCCESS);
+            EXPECT_EQ(off, 0);
+            EXPECT_EQ(joined, v.expected);
+            EXPECT_EQ(calls, (units + pieceUnits - 1) / pieceUnits);
+        }
+    }
 }
 
 // cbLen odd, only NUL should be written (explicit)

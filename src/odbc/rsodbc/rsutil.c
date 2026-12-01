@@ -1422,7 +1422,8 @@ SQLRETURN copyBinaryToHexDataBigLen(const char *pSrc, SQLINTEGER iSrcLen, char *
 //---------------------------------------------------------------------------------------------------------igarish
 // Copy UTF-8 source string to wide character (SQLWCHAR) destination buffer with support for sequential fetches.
 //
-// Converts UTF-8 encoded source data to platform-specific wide character format (UTF-16 on Windows, UTF-32 on Linux).
+// Converts UTF-8 encoded source data to the application's wide character format (UTF-16, or UTF-32 for iODBC
+// applications that use 4-byte SQLWCHAR).
 // Supports partial data retrieval through sequential fetches using cbLenOffset.
 //
 // Parameters:
@@ -1442,7 +1443,7 @@ SQLRETURN copyBinaryToHexDataBigLen(const char *pSrc, SQLINTEGER iSrcLen, char *
 // Notes:
 //   - All length parameters (cbLen, pcbLenInd) are in bytes, not characters
 //   - Destination buffer is always null-terminated when cchLen > 0
-//   - Allocates temporary buffer for conversion; caller need not free
+//   - Converts into an internal buffer (stack for short UTF-32 values, heap otherwise); caller need not free
 //   - Sequential fetches: cbLenOffset tracks position across multiple calls
 SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
                              SQLINTEGER iSrcLen, SQLWCHAR *pDest, SQLLEN cbLen,
@@ -1506,8 +1507,14 @@ SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
                        ? ((iSrcLen == SQL_NTS) ? (int)strlen(pSrc) : iSrcLen)
                        : 0;
 
+    // Resolve the application Unicode mode once for this value. Reusing the
+    // matching unit size keeps conversion, offsets, lengths, and termination
+    // consistent while avoiding repeated thread-local mode lookups.
+    const int unicodeType = get_app_unicode_type();
+    const size_t wcharSize = sizeofSQLWCHAR(unicodeType);
+
     // Maximum number of wide characters the buffer can hold
-    int cchLen = (int)(cbLen / sizeofSQLWCHAR());
+    int cchLen = (int)(cbLen / wcharSize);
 
     // Handle NULL data case
     if (pSrc == NULL || iSrcLen == SQL_NULL_DATA) {
@@ -1531,7 +1538,7 @@ SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
             *pcbLenInd = 0; // Empty string has length 0
         }
         if (cchLen > 0) {
-            setFirstSqlwcharNull(pDest);
+            memset(pDest, 0, wcharSize);
             // Return SUCCESS even with zero buffer
             return SQL_SUCCESS;
         }
@@ -1552,39 +1559,39 @@ SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
 
     // Determine character count and length after conversion
     static const size_t SHORT_BUFFER_LENGTH = 256;
-    const int ut = get_app_unicode_type();
 
-    union {
-        uint16_t u16[SHORT_BUFFER_LENGTH];
-        uint32_t u32[SHORT_BUFFER_LENGTH];
-    } sbuf; // lives to end of function
+    uint32_t sbuf[SHORT_BUFFER_LENGTH]; // UTF-32 stack buffer
 
     SQLWCHAR *wcharStr = NULL;
     size_t wcharLen = 0;
     bool useHeap = false;
+    std::u16string u16Str; // lives to end of function
 
     const bool canUseStack =
         (bytesLen >= 0) && ((size_t)bytesLen + 1 <= SHORT_BUFFER_LENGTH);
 
-    if (canUseStack) {
-        if (ut == SQL_DD_CP_UTF32) {
-            wcharStr = (SQLWCHAR *)sbuf.u32; // 256 UTF-32 units
-        } else {
-            wcharStr = (SQLWCHAR *)sbuf.u16; // 256 UTF-16 units
-        }
+    if (unicodeType == SQL_DD_CP_UTF16) {
+        // UTF-16 applications (Linux/Windows): convert in a single pass and
+        // copy from the result below, without a separate length pass.
+        wcharLen = char_utf8_to_utf16_str(pSrc, bytesLen, u16Str);
+        wcharStr = (SQLWCHAR *)u16Str.data();
+    } else if (canUseStack) {
+        // UTF-32 (iODBC), short values: convert into the stack buffer.
+        wcharStr = (SQLWCHAR *)sbuf; // 256 UTF-32 units
         wcharLen =
             utf8_to_sqlwchar_str(pSrc, bytesLen, wcharStr, SHORT_BUFFER_LENGTH,
-                                 /*totalNeeded*/ NULL, ut);
+                                 /*totalNeeded*/ NULL, unicodeType);
     } else {
         wcharStr = NULL;
-        wcharLen = utf8_to_sqlwchar_alloc(pSrc, bytesLen, &wcharStr, ut);
+        wcharLen =
+            utf8_to_sqlwchar_alloc(pSrc, bytesLen, &wcharStr, unicodeType);
         useHeap = true;
     }
 
-    // Detect conversion failure for both heap and stack paths:
+    // Detect conversion failure on all paths (bytesLen > 0 here):
     // - heap path: wcharStr == nullptr on failure
-    // - stack path: wcharStr != nullptr but wcharLen == 0 on failure (with
-    // bytesLen > 0)
+    // - stack and UTF-16 paths: wcharStr != nullptr but wcharLen == 0 on
+    //   failure
     if ((bytesLen > 0) && (!wcharStr || wcharLen == 0)) {
         // Free only if heap-allocated
         if (useHeap && wcharStr) {
@@ -1626,7 +1633,7 @@ SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
     // Set the indicator to length of data available at the start of current
     // call This matches the behavior of copyStrDataBigLen
     if (pcbLenInd) {
-        *pcbLenInd = remainingChars * sizeofSQLWCHAR();
+        *pcbLenInd = remainingChars * wcharSize;
     }
 
     // Calculate how many characters to copy in this call, starting from
@@ -1644,13 +1651,12 @@ SQLRETURN copyWStrDataBigLen(RS_STMT_INFO *pStmt, const char *pSrc,
         // Final green light to do the copy and null termination
         if (copyChars > 0 && currentChar >= 0 &&
             (currentChar + copyChars) <= wcharLen && wcharStr) {
-            memcpy(pDest, (char *)wcharStr + (currentChar * sizeofSQLWCHAR()),
-                   copyChars * sizeofSQLWCHAR());
+            memcpy(pDest, (char *)wcharStr + (currentChar * wcharSize),
+                   copyChars * wcharSize);
         }
         // Write null terminator with proper size for current Unicode format
-        if ((copyChars * sizeofSQLWCHAR()) < cbLen) {
-            memset((char *)pDest + (copyChars * sizeofSQLWCHAR()), 0,
-                   sizeofSQLWCHAR());
+        if ((copyChars * wcharSize) < cbLen) {
+            memset((char *)pDest + (copyChars * wcharSize), 0, wcharSize);
         }
     } // else check the offset or cchLen == 0 :
 
