@@ -254,7 +254,9 @@ TEST(SslCaFilePolicy, the_ca_file_state_helper_separates_missing_from_unreadable
     RS_UNLINK(file.c_str());
 }
 
-// The cheap screen for the built-in root.crt: a 4 KB read instead of parsing its 144 certificates.
+// The cheap screen for the built-in root.crt: a 4 KB read instead of parsing every
+// certificate in the bundle. The count tracks the Mozilla/curl extract and changes on
+// every refresh, so nothing here may depend on it.
 TEST(SslCaFilePolicy, the_certificate_header_probe_accepts_a_pem_bundle_and_refuses_text) {
     const std::string builtInRoot = rsfake::builtInRootPath();
     if (builtInRoot.empty()) {
