@@ -4,7 +4,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <thread>
-#include <unordered_map>
 #include <rslog.h>
 #include <random>
 #include <string>
@@ -12,6 +11,8 @@
 #include <regex>
 #include <openssl/sha.h>
 #include <cstring>
+#include "CredentialCache.h"
+#include "RegisterClientCacheKey.h"
 #include "IAMUtils.h"
 #include "WEBServer.h"
 #include <aws/core/client/ClientConfiguration.h>
@@ -119,15 +120,19 @@ namespace {
      */
     static const int DEFAULT_BROWSER_AUTH_VERIFY_TIMEOUT = 120;
     /**
-     * Cache used to hold the result of the RegisterClient API call
+     * Cache holding the result of the RegisterClient API call, shared by every
+     * connection in the process for as long as the driver is loaded.
+     *
+     * Held in a function-local static so it is constructed on first use rather than
+     * depending on the initialization order of objects in other translation units,
+     * and bounded, expiring and internally synchronized because connections reach it
+     * concurrently and are not serialized against each other.
      */
-    static std::unordered_map<std::string, RegisterClientResult> m_registerClientCache;
-    /**
-     * Key used for the register client result cache
-     */
-    std::string m_registerClientCacheKey;
+    CredentialCache<RegisterClientResult>& GetRegisterClientCache() {
+        static CredentialCache<RegisterClientResult> cache;
 
-    std::string m_idcClientDisplayName;
+        return cache;
+    }
 }
 
 BrowserIdcAuthPlugin::BrowserIdcAuthPlugin(
@@ -182,7 +187,14 @@ void BrowserIdcAuthPlugin::InitArgumentsMap() {
 	                                   ? CLIENT_NAME
 	                                   : m_config.GetIdcClientDisplayName();
 
-    m_registerClientCacheKey = issuer_url + ":" + idc_region + ":" + std::to_string(listen_port);
+    /* Keyed on the listen port the registration request is built from rather than on
+       the port as supplied: the request carries the default when the connection leaves
+       it unset, so a connection that omits it and one that sets it to the default
+       produce the same request and share one registration. IAM_KEY_LISTEN_PORT is
+       always present by this point, so reading it does not add an entry that
+       ValidateArgumentsMap would then take for a supplied value. */
+    m_registerClientCacheKey = BuildRegisterClientCacheKey(
+        issuer_url, idc_region, m_argsMap[IAM_KEY_LISTEN_PORT], m_idcClientDisplayName);
 }
 
 void BrowserIdcAuthPlugin::ValidateArgumentsMap() {
@@ -254,17 +266,11 @@ Aws::Client::ClientConfiguration BrowserIdcAuthPlugin::BuildIdcClientConfig(cons
 RegisterClientResult BrowserIdcAuthPlugin:: GetRegisterClientResult() {
     RS_LOG_DEBUG("IAMIDC", "BrowserIdcAuthPlugin::RegisterClient");
 
-    // Check if a RegisterClientResult exists in the cache and if it is not expired
-    if (m_registerClientCache.count(m_registerClientCacheKey) > 0) {
-        // check if RegisterClientResult found from cache is expired
-        if (m_registerClientCache[m_registerClientCacheKey].GetClientSecretExpiresAt() >
-            system_clock::to_time_t(system_clock::now())) {
-            RS_LOG_DEBUG("IAMIDC", "Valid RegisterClientResult found from cache");
-            return m_registerClientCache[m_registerClientCacheKey];
-        } else {
-            RS_LOG_DEBUG("IAMIDC", "RegisterClientResult found from cache is expired");
-            m_registerClientCache.erase(m_registerClientCacheKey);
-        }
+    // Check whether a live RegisterClientResult exists in the cache
+    RegisterClientResult cachedResult;
+    if (GetRegisterClientCache().Get(m_registerClientCacheKey, cachedResult)) {
+        RS_LOG_DEBUG("IAMIDC", "Valid RegisterClientResult found from cache");
+        return cachedResult;
     }
 
     // If the cached RegisterClientResult is not found or has expired, call IdC and register new client
@@ -287,7 +293,13 @@ RegisterClientResult BrowserIdcAuthPlugin:: GetRegisterClientResult() {
         HandleRegisterClientError(outcome);
     }
 
-    m_registerClientCache[m_registerClientCacheKey] = outcome.GetResult();
+    /* GetClientSecretExpiresAt is a Unix timestamp in seconds; the cache works in
+       milliseconds. */
+    GetRegisterClientCache().Put(
+        m_registerClientCacheKey,
+        outcome.GetResult(),
+        static_cast<int64_t>(outcome.GetResult().GetClientSecretExpiresAt()) * 1000LL);
+
     return outcome.GetResult();
 }
 

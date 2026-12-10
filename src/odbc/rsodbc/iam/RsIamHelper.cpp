@@ -1,5 +1,7 @@
 #include "RsIamHelper.h"
 #include "RsIamClient.h"
+#include "CredentialCache.h"
+#include "CredentialCacheKey.h"
 #include "IAMUtils.h"
 #include "rslock.h"
 #include <rslog.h>
@@ -10,7 +12,6 @@
 #include <locale>
 #include <codecvt>
 #include <type_traits>
-#include <unordered_map>
 #ifdef WIN32
 #include <lmcons.h>
 #endif
@@ -29,15 +30,115 @@ in order to use the GetObject memeber function from Json::JsonValue */
 using namespace Redshift::IamSupport;
 
 // Static ==========================================================================================
-// Map user credentials to unique keys to improve security
-static std::unordered_map<rs_string, RsCredentials> s_iamCredentialsCache;
+namespace
+{
+    /// @brief Holds the IAM helper lock for a scope.
+    ///
+    /// Building a cache key and storing an entry allocate, so the lock is released on the
+    /// way out of the scope however the scope ends; releasing it by hand after the call
+    /// would leave it held for the life of the loaded driver if the call threw.
+    class ScopedIamHelperLock
+    {
+    public:
+        ScopedIamHelperLock()
+        {
+            rsLockMutex(RsIamHelper::s_iam_helper_criticalSection);
+        }
+
+        ~ScopedIamHelperLock()
+        {
+            rsUnlockMutex(RsIamHelper::s_iam_helper_criticalSection);
+        }
+
+    private:
+        ScopedIamHelperLock(const ScopedIamHelperLock&);
+        ScopedIamHelperLock& operator=(const ScopedIamHelperLock&);
+    };
+
+    /// @brief The credentials cached for the lifetime of the loaded driver, keyed by the
+    ///        full set of connection parameters that decide which credentials a
+    ///        connection receives (see RsIamHelper::GetCacheKey).
+    ///
+    /// Held in a function-local static so that it is constructed on first use, whichever
+    /// connection gets there first, rather than depending on the initialization order of
+    /// objects in other translation units.
+    CredentialCache<RsCredentials>& GetIamCredentialsCache()
+    {
+        static CredentialCache<RsCredentials> cache;
+
+        return cache;
+    }
+
+    /// @brief Whether the cached credentials hold the values the given authentication
+    ///        path needs.
+    ///
+    /// @param in_credentials   The cached credentials.
+    /// @param in_isNativeAuth  Whether the lookup is for the native (IdP token) path.
+    ///
+    /// @return true if the credentials are usable, else false.
+    bool AreCachedCredentialsUsable(const RsCredentials& in_credentials, bool in_isNativeAuth)
+    {
+        if (in_isNativeAuth)
+        {
+            return !in_credentials.GetIdpToken().empty();
+        }
+
+        return !in_credentials.GetDbUser().empty() && !in_credentials.GetDbPassword().empty();
+    }
+
+    /// @brief Look up credentials that may be reused for the given connection settings.
+    ///
+    /// @param in_settings          Connection settings.
+    /// @param in_isNativeAuth      Whether the lookup is for the native (IdP token) path.
+    /// @param out_credentials      Receives the credentials on a hit. May be NULL.
+    ///
+    /// @return true if credentials usable by this connection were found, else false.
+    bool LookupCachedCredentials(
+        const RsSettings& in_settings,
+        bool in_isNativeAuth,
+        RsCredentials* out_credentials)
+    {
+        if (!IsCredentialCachingAllowed(in_settings))
+        {
+            return false;
+        }
+
+        const rs_string cacheKey = BuildCredentialCacheKey(in_settings);
+
+        RsCredentials cachedCredentials;
+        if (!GetIamCredentialsCache().Get(cacheKey, cachedCredentials))
+        {
+            RS_LOG_DEBUG(
+                "IAMHLP",
+                "RsIamHelper: no live cached credentials for this connection, native:%d",
+                static_cast<int>(in_isNativeAuth));
+
+            return false;
+        }
+
+        if (!AreCachedCredentialsUsable(cachedCredentials, in_isNativeAuth))
+        {
+            // The entry cannot serve this connection, so it is of no use to any other
+            // connection with the same key either.
+            GetIamCredentialsCache().Erase(cacheKey);
+
+            return false;
+        }
+
+        if (out_credentials)
+        {
+            *out_credentials = cachedCredentials;
+        }
+
+        return true;
+    }
+}
 
 std::regex hostPattern("(.+)\\.(.+)\\.(.+).redshift(-dev)?\\.amazonaws\\.com(.)*");
 std::regex serverlessWorkgroupHostPattern("(.+)\\.(.+)\\.(.+).redshift-serverless(-dev)?\\.amazonaws\\.com(.)*");
 std::regex nlbHostPattern("(.+)\\.elb\\.(.+)\\.amazonaws\\.com(.)*");
 
 
-RsSettings RsIamHelper::s_rsSettings;
 MUTEX_HANDLE RsIamHelper::s_iam_helper_criticalSection = rsCreateMutex();;
 
 
@@ -108,141 +209,20 @@ bool RsIamHelper::GetIamCachedSettings(
     const RsSettings& in_settings,
     bool isNativeAuth)
 {
-   bool rc;
+    ScopedIamHelperLock lock;
 
-   rsLockMutex(s_iam_helper_criticalSection);
-
-    if (in_settings.m_disableCache || !IsValidIamCachedSettings(in_settings, isNativeAuth))
-    {
-        rc = false;
-    }
-    else
-    {
-        rs_string cacheKey = GetCacheKey(in_settings);
-        out_iamCredentials = s_iamCredentialsCache[cacheKey];
-
-        rc = true;
-    }
-
-    rsUnlockMutex(s_iam_helper_criticalSection);
-
-    return rc;
+    return LookupCachedCredentials(in_settings, isNativeAuth, &out_iamCredentials);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 bool RsIamHelper::IsValidIamCachedSettings(const RsSettings& in_settings, bool isNativeAuth)
 {
-    bool rc;
+    /* The lookup reads an entry and may then erase it by key. Without this hold, a store
+       landing between the two is the entry erased, dropping credentials a connection just
+       authenticated for. The cache locks each call, but it is the pair that must be atomic. */
+    ScopedIamHelperLock lock;
 
-//    paLockMutex(s_iam_helper_criticalSection);
-
-    long currentTime = Aws::Utils::DateTime::Now().Millis();
-
-    /* if users use profile based authentication, disable cache */
-    if (in_settings.m_authType == IAM_AUTH_TYPE_PROFILE ||
-        !in_settings.m_awsProfile.empty() ||
-        in_settings.m_useInstanceProfile)
-    {
-        rc = false;
-    }
-    else
-    {
-        rs_string cacheKey = GetCacheKey(in_settings);
-        std::unordered_map<rs_string, RsCredentials>::iterator credentialItr = s_iamCredentialsCache.find(cacheKey);
-        if (credentialItr == s_iamCredentialsCache.end())
-        {
-            rc = false;
-        }
-        else
-        {
-            RsCredentials cachedCredentials = credentialItr->second;
-
-            if (!isNativeAuth
-                &&
-                (cachedCredentials.GetDbUser().empty() ||
-                cachedCredentials.GetDbPassword().empty() ||
-                cachedCredentials.GetExpirationTime() == 0 ||
-                currentTime > cachedCredentials.GetExpirationTime()))
-            {
-                // remove invalid cached credentials
-                s_iamCredentialsCache.erase(credentialItr);
-
-                rc =  false;
-            }
-            else
-            if (isNativeAuth
-                &&
-                (cachedCredentials.GetIdpToken().empty() ||
-                    cachedCredentials.GetExpirationTime() == 0 ||
-                    currentTime > cachedCredentials.GetExpirationTime()))
-            {
-                RS_LOG_DEBUG("IAMHLP", "RsIamHelper::IsValidIamCachedSettings not from cache: currentTime:%ld GetExpirationTime():%ld no token:%d", 
-                    currentTime, cachedCredentials.GetExpirationTime(), cachedCredentials.GetIdpToken().empty());
-
-                // remove invalid cached credentials
-                s_iamCredentialsCache.erase(credentialItr);
-
-                rc = false;
-            }
-            else
-            {
-                /* Update this function every time when an IAM related connection attribute is added */
-                rc =
-                    (s_rsSettings.m_host == in_settings.m_host || 
-                    s_rsSettings.m_host == in_settings.m_managedVpcUrl) &&
-                    s_rsSettings.m_username == in_settings.m_username &&
-                    s_rsSettings.m_password == in_settings.m_password &&
-                    s_rsSettings.m_database == in_settings.m_database &&
-                    s_rsSettings.m_sslMode == in_settings.m_sslMode  &&
-                    s_rsSettings.m_disableCache == in_settings.m_disableCache &&
-
-                    s_rsSettings.m_authType == in_settings.m_authType &&
-                    s_rsSettings.m_dbUser == in_settings.m_dbUser &&
-                    s_rsSettings.m_accessKeyID == in_settings.m_accessKeyID &&
-                    s_rsSettings.m_secretAccessKey == in_settings.m_secretAccessKey &&
-                    s_rsSettings.m_sessionToken == in_settings.m_sessionToken &&
-                    s_rsSettings.m_awsRegion == in_settings.m_awsRegion &&
-                    s_rsSettings.m_clusterIdentifer == in_settings.m_clusterIdentifer &&
-                    s_rsSettings.m_dbGroups == in_settings.m_dbGroups &&
-                    s_rsSettings.m_forceLowercase == in_settings.m_forceLowercase &&
-                    s_rsSettings.m_userAutoCreate == in_settings.m_userAutoCreate &&
-                    s_rsSettings.m_endpointUrl == in_settings.m_endpointUrl &&
-                    s_rsSettings.m_stsEndpointUrl == in_settings.m_stsEndpointUrl &&
-                    s_rsSettings.m_authProfile == in_settings.m_authProfile &&
-                    s_rsSettings.m_stsConnectionTimeout == in_settings.m_stsConnectionTimeout &&
-
-                    s_rsSettings.m_accessDuration == in_settings.m_accessDuration &&
-                    s_rsSettings.m_pluginName == in_settings.m_pluginName &&
-                    s_rsSettings.m_idpHost == in_settings.m_idpHost &&
-                    s_rsSettings.m_idpPort == in_settings.m_idpPort &&
-                    s_rsSettings.m_idpTenant == in_settings.m_idpTenant &&
-                    s_rsSettings.m_idpPartition == in_settings.m_idpPartition &&
-                    s_rsSettings.m_clientSecret == in_settings.m_clientSecret &&
-                    s_rsSettings.m_clientId == in_settings.m_clientId &&
-                    s_rsSettings.m_scope == in_settings.m_scope &&
-                    s_rsSettings.m_idp_response_timeout == in_settings.m_idp_response_timeout &&
-                    s_rsSettings.m_login_url == in_settings.m_login_url &&
-                    s_rsSettings.m_role_arn == in_settings.m_role_arn &&
-                    s_rsSettings.m_web_identity_token == in_settings.m_web_identity_token &&
-                    s_rsSettings.m_duration == in_settings.m_duration &&
-                    s_rsSettings.m_role_session_name == in_settings.m_role_session_name &&
-                    s_rsSettings.m_dbGroupsFilter == in_settings.m_dbGroupsFilter &&
-                    s_rsSettings.m_listen_port == in_settings.m_listen_port &&
-                    s_rsSettings.m_appId == in_settings.m_appId &&
-                    s_rsSettings.m_oktaAppName == in_settings.m_oktaAppName &&
-                    s_rsSettings.m_partnerSpid == in_settings.m_partnerSpid &&
-                    s_rsSettings.m_loginToRp == in_settings.m_loginToRp &&
-                    s_rsSettings.m_preferredRole == in_settings.m_preferredRole &&
-                    s_rsSettings.m_sslInsecure == in_settings.m_sslInsecure &&
-                    s_rsSettings.m_groupFederation == in_settings.m_groupFederation &&
-                    s_rsSettings.m_managedVpcUrl == in_settings.m_managedVpcUrl;
-            }
-        }
-    }
-
-//    paUnlockMutex(s_iam_helper_criticalSection);
-
-    return rc;
+    return LookupCachedCredentials(in_settings, isNativeAuth, NULL);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -250,15 +230,33 @@ void RsIamHelper::SetIamCachedSettings(
     const RsCredentials& in_iamCredentials,
     const RsSettings& in_settings)
 {
-    if(!in_settings.m_disableCache) {
-        rsLockMutex(s_iam_helper_criticalSection);
+    /* The same policy the lookup applies. An entry stored for a connection the lookup
+       will never serve cannot be read again, and would take up a slot in the bounded
+       cache that a usable entry needs. */
+    if(IsCredentialCachingAllowed(in_settings)) {
+        ScopedIamHelperLock lock;
+
+        /* Put declines a value that has already expired, so both times are logged: a wrong
+           unit otherwise looks like a cache that never hits. */
+        const int64_t expiration = in_iamCredentials.GetExpirationTime();
+        const int64_t now = Aws::Utils::DateTime::Now().Millis();
+
+        RS_LOG_DEBUG(
+            "IAMHLP",
+            "RsIamHelper::SetIamCachedSettings storing credentials, expiration:%lld now:%lld%s",
+            static_cast<long long>(expiration),
+            static_cast<long long>(now),
+            expiration <= now ? " (already expired, will not be stored)" : "");
 
         rs_string cacheKey = GetCacheKey(in_settings);
-        s_iamCredentialsCache[cacheKey] = in_iamCredentials;
-
-        s_rsSettings = in_settings;
-
-        rsUnlockMutex(s_iam_helper_criticalSection);
+        GetIamCredentialsCache().Put(cacheKey, in_iamCredentials, expiration);
+    }
+    else
+    {
+        RS_LOG_DEBUG(
+            "IAMHLP",
+            "RsIamHelper::SetIamCachedSettings not caching: this connection's credentials "
+            "are not cacheable");
     }
 }
 
@@ -311,6 +309,13 @@ void RsIamHelper::SetIamSettings(
 {
     RS_LOG_DEBUG("IAMHLP", "RsIamHelper::SetIamSettings");
     rs_string temp;
+
+    /* The settings belong to the connection handle and outlive a single authentication,
+       and the branches below do not each assign every member. Start from a clean state so
+       that what the cache key is built from is a function of this connection's properties
+       alone, rather than carrying values over from an earlier connection on the same
+       handle. */
+    settings = RsSettings();
 
     settings.m_iamAuth = isIAMAuth;
     SetCommonFederatedAuthSettings(pIamProps, settings);
@@ -549,27 +554,7 @@ void RsIamHelper::SetCommonFederatedAuthSettings(RS_IAM_CONN_PROPS_INFO *pIamPro
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 rs_string RsIamHelper::GetCacheKey(const RsSettings& in_settings)
 {
-    rs_string cacheKey("");
-
-#if defined(WIN32) || defined(_WIN64)
-    char uname[UNLEN + 1];
-    DWORD unameLength = UNLEN + 1;
-    if (GetUserNameA(uname, &unameLength) == 0)
-    {
-        rs_string errMsg = "Failed to retrieve Windows username, error: " + std::to_string(GetLastError());
-        RS_LOG_DEBUG("IAMHLP", "RsIamHelper::GetCacheKey %s",	errMsg.c_str()); 
-    }
-    else
-    {
-        cacheKey = rs_string(uname);
-    }
-#endif
-
-    cacheKey += in_settings.m_username + in_settings.m_password + IAMUtils::convertToUTF8(in_settings.m_pluginName)
-        + IAMUtils::convertToUTF8(in_settings.m_idpHost) + std::to_string(in_settings.m_idpPort)
-        + IAMUtils::convertToUTF8(in_settings.m_preferredRole);
-
-    return cacheKey;
+    return BuildCredentialCacheKey(in_settings);
 }
 
 /*======================================================================================*/

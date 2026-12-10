@@ -5,6 +5,7 @@
 // #include "RsIamHelper.h"
 #include "IAMCredentials.h"
 #include "RsSettings.h"
+#include <cstdint>
 
 #include <aws/core/auth/AWSCredentialsProvider.h>
 
@@ -31,7 +32,7 @@ namespace RedshiftODBC
         RsCredentials(
             const rs_string& in_dbUser,
             const rs_string& in_dbPassword,
-            long in_expirationTime);
+            int64_t in_expirationTime);
 
         /// @brief Constructor
         ///
@@ -44,11 +45,6 @@ namespace RedshiftODBC
 		/// @param idp_token          The native IDP tokens
 		explicit RsCredentials(
 			const rs_string& idp_token);
-
-        /// @brief Returns the settings of the credentials holder
-        ///
-        /// @return the connection settings of the credentials holder.
-        const RsSettings & GetSettings() const;
 
         /// @brief Returns the database user of the credentials holder
         ///
@@ -72,13 +68,14 @@ namespace RedshiftODBC
 
         /// @brief Sets the expiration time of the credentials holder
         ///
-        /// @param in_expirationTime       The Redshift cluster credentials expiration time
-        void SetExpirationTime(long in_expirationTime);
+        /// @param in_expirationTime       The Redshift cluster credentials expiration time,
+        ///                                in milliseconds since the epoch
+        void SetExpirationTime(int64_t in_expirationTime);
 
         /// @brief Returns the Redshift cluster credentials expiration time of the credentials holder
         ///
         /// @return The Redshift cluster credentials expiration time of the credentials holder.
-        long GetExpirationTime() const;
+        int64_t GetExpirationTime() const;
 
         /// @brief Sets the host of the credentials holder
         ///
@@ -130,14 +127,12 @@ namespace RedshiftODBC
         ~RsCredentials();
 
     private:
-        /* Connection settings cached by the credentials holder. [Read-only]
-           Used to verify if the cached IAM credentials is valid */
-        RsSettings  m_settings;
-
         /* Redshift cluster credentials cached by the credentials holder */
         rs_string m_dbUser;
         rs_string m_dbPassword;
-        long  m_expirationTime;
+        /* Milliseconds since the epoch, which exceeds a signed 32-bit range. A 64-bit type
+           is required: long is 32 bits on Windows, where the value would be truncated. */
+        int64_t m_expirationTime;
 
         /* Host and port retrieved from DescribeCluster call */
         rs_string m_host;

@@ -39,6 +39,13 @@ namespace Redshift
             // @brief Client to call IdC functions
             std::shared_ptr<Aws::SSOOIDC::SSOOIDCClient> pIdcClient_;
 
+            // @brief Key under which this connection's client registration is cached.
+            //        Covers the parameters the registration request is built from.
+            rs_string m_registerClientCacheKey;
+
+            // @brief Client name sent in the client registration request
+            rs_string m_idcClientDisplayName;
+
             // @brief Initialize the arguments map
             void InitArgumentsMap() override;
 

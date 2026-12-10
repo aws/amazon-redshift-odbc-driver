@@ -140,6 +140,13 @@ struct RsSettings
 
     RsSettings() :
         m_port(0),
+        /* m_httpsProxyPort and m_useProxyForIdpAuth are read when the credential cache
+           key is built, and a connection that carries no proxy properties never assigns
+           them. m_proxyPort is initialized alongside them because printRsSettings reads
+           it the same way. */
+        m_proxyPort(0),
+        m_httpsProxyPort(0),
+        m_useProxyForIdpAuth(false),
         m_idpPort(0),
         m_idp_response_timeout(0),
         m_listen_port(0),

@@ -607,10 +607,12 @@ INSTANTIATE_TEST_SUITE_P(
 // false whenever m_useInstanceProfile is true, regardless of any other
 // settings.
 //
-// IsValidIamCachedSettings is a public static method (moved from private). This
-// is safe because it's a pure function with no side effects — it takes a const
-// RsSettings reference and a bool, and returns a bool. There's no encapsulation
-// concern with making a stateless validation function public.
+// IsValidIamCachedSettings is a public static method (moved from private). It is
+// not a pure function: it performs the credential cache lookup, so it takes the
+// IAM helper lock and discards the entry it finds if that entry cannot serve the
+// authentication path asked about. The cases below are safe to call because
+// m_useInstanceProfile makes the caching policy reject the connection before any
+// lookup happens. Do not use it elsewhere as a read-only probe.
 // =============================================================================
 
 TEST(CACHE_DISABLED_TEST_SUITE, InstanceProfile_DisablesCache_NonNativeAuth) {
