@@ -412,6 +412,8 @@ EXPORTS
 	?InferCredentialsProvider@RsIamClient@RedshiftODBC@@IEAA?AV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@XZ
 	; RsIamHelper::IsValidIamCachedSettings(const RsSettings&, bool) - public static
 	?IsValidIamCachedSettings@RsIamHelper@@SA_NAEBURsSettings@@_N@Z
+	; RsIamHelper::SetIamSettings(bool, RS_IAM_CONN_PROPS_INFO*, RS_PROXY_CONN_PROPS_INFO*, RsSettings&) - public static
+	?SetIamSettings@RsIamHelper@@SAX_NPEAURS_IAM_CONN_PROPS_INFO@@PEAURS_PROXY_CONN_PROPS_INFO@@AEAURsSettings@@@Z
 	; RsIamClient static members
 	?s_iamClientCount@RsIamClient@RedshiftODBC@@2HA
 	?s_criticalSection@RsIamClient@RedshiftODBC@@2PEAXEA

@@ -1,8 +1,21 @@
 #include "RsCredentials.h"
 
+#include <utility>
+
 using namespace RedshiftODBC;
 using namespace Redshift::IamSupport;
 using namespace Aws::Auth;
+
+/* The expiration is milliseconds since the epoch, around 1.79e12 as of 2026, against a
+   signed 32-bit maximum of about 2.15e9. Narrowing it truncates every value handed to
+   CredentialCache::Put where the narrower type is 32 bits, the cache then reads the
+   result as long past, and every connection authenticates again - a browser prompt, on
+   the plugins that open one. Asserted here rather than in a unit test because long is 64
+   bits on Linux and macOS, so a narrowing is invisible to anything that only checks a
+   value round-tripping on those platforms. Unevaluated, so it needs no linkage. */
+static_assert(
+    sizeof(decltype(std::declval<const RsCredentials&>().GetExpirationTime())) >= 8,
+    "RsCredentials expiration is milliseconds since the epoch and needs a 64-bit type");
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 RsCredentials::RsCredentials(
@@ -20,7 +33,7 @@ RsCredentials::RsCredentials(
 RsCredentials::RsCredentials(
     const rs_string& in_dbUser,
     const rs_string& in_dbPassword,
-    long in_expirationTime) :
+    int64_t in_expirationTime) :
     IAMCredentials(),
     m_dbUser(in_dbUser),
     m_dbPassword(in_dbPassword),
@@ -49,12 +62,6 @@ RsCredentials::RsCredentials(
     m_port(0)
 {
     /* Do nothing */
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////
-const RsSettings& RsCredentials::GetSettings() const
-{
-    return m_settings;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -106,7 +113,7 @@ void RsCredentials::SetDbPassword(const rs_string& in_dbPassword)
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-long RsCredentials::GetExpirationTime() const
+int64_t RsCredentials::GetExpirationTime() const
 {
     return m_expirationTime;
 }
@@ -114,13 +121,13 @@ long RsCredentials::GetExpirationTime() const
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void RsCredentials::SetFixExpirationTime()
 {
-	long currentTime = Aws::Utils::DateTime::Now().Millis();
+	int64_t currentTime = Aws::Utils::DateTime::Now().Millis();
 
 	m_expirationTime = currentTime + (15 * 60 * 1000);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-void RsCredentials::SetExpirationTime(long in_expirationTime)
+void RsCredentials::SetExpirationTime(int64_t in_expirationTime)
 {
     m_expirationTime = in_expirationTime;
 }
