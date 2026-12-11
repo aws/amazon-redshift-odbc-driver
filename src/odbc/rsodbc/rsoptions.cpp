@@ -1088,6 +1088,12 @@ SQLRETURN  SQL_API RsOptions::RS_SQLSetConnectAttr(SQLHDBC phdbc,
                     // Commit the changes
                   RsTransaction::RS_SQLTransact(NULL, phdbc, SQL_COMMIT);
                 }
+                else if(pConnAttr->iAutoCommit && !iVal
+                        && pConn->pConnectProps->iUseDeclareFetch)
+                {
+                    // Open cursors join the application's transaction.
+                    libpqAdoptPortalTransactions(pConn);
+                }
             }
 
             pConnAttr->iAutoCommit = iVal;
@@ -1291,8 +1297,10 @@ SQLRETURN  SQL_API RsOptions::RS_SQLSetConnectAttr(SQLHDBC phdbc,
         {
             if(pConn->isConnectionOpen())
             {
-                // Is connection has active transaction?
-                if(!libpqIsTransactionIdle(pConn))
+                // The application's own transaction is open: refused with HY011
+                // before the value is checked, as before UseDeclareFetch cursors
+                // existed, so applications keep getting the same SQLSTATE.
+                if(!libpqIsTransactionIdle(pConn) && !libpqHasDriverPortalTransaction(pConn))
                 {
                     rc = SQL_ERROR;
                     addError(
@@ -1302,6 +1310,8 @@ SQLRETURN  SQL_API RsOptions::RS_SQLSetConnectAttr(SQLHDBC phdbc,
                     goto error;
                 }
 
+                // Validate the value before anything is changed: a call that
+                // fails must leave the connection, and its cursors, as they were.
                 if(iVal != SQL_TXN_READ_UNCOMMITTED 
                     && iVal != SQL_TXN_READ_COMMITTED 
                     && iVal != SQL_TXN_REPEATABLE_READ
@@ -1309,6 +1319,42 @@ SQLRETURN  SQL_API RsOptions::RS_SQLSetConnectAttr(SQLHDBC phdbc,
                 {
                     rc = SQL_ERROR;
                     addError(&pConn->pErrorList,"HY024", "Invalid attribute value", 0, NULL);
+                    goto error;
+                }
+
+                // Redshift supports only SERIALIZABLE, so every valid value is
+                // stored as SERIALIZABLE. When that is already the setting and
+                // the open transaction is the driver's cursor transaction
+                // (autocommit on), nothing changes: keep the cursor open.
+                if(pConnAttr->iTxnIsolation == SQL_TXN_SERIALIZABLE
+                    && libpqHasDriverPortalTransaction(pConn))
+                {
+                    if(iVal != SQL_TXN_SERIALIZABLE)
+                    {
+                        iVal = SQL_TXN_SERIALIZABLE;
+                        rc = SQL_SUCCESS_WITH_INFO;
+                        addError(&pConn->pErrorList,"01S02", "Option value changed", 0, NULL);
+                    }
+                    break;
+                }
+
+                // A UseDeclareFetch cursor under autocommit runs in a transaction
+                // the driver started, not the application's (see
+                // libpqFreeDriverPortalTransaction).
+                if(libpqFreeDriverPortalTransaction(pConn) == SQL_ERROR)
+                {
+                    rc = SQL_ERROR;
+                    goto error;
+                }
+
+                // Is connection has active transaction?
+                if(!libpqIsTransactionIdle(pConn))
+                {
+                    rc = SQL_ERROR;
+                    addError(
+                        &pConn->pErrorList, "HY011",
+                        "Attribute cannot be set now: SQL_ATTR_TXN_ISOLATION",
+                        0, NULL);
                     goto error;
                 }
 

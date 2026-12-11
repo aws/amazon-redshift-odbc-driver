@@ -68,7 +68,24 @@ typedef void * HKEY;
 
 typedef pthread_t THREAD_HANDLE;
 typedef pthread_mutex_t * MUTEX_HANDLE;
+#ifdef __APPLE__
+/**
+ * @brief Counting semaphore for macOS.
+ *
+ * macOS does not implement unnamed POSIX semaphores (sem_init fails with
+ * ENOSYS), so a sem_t lock there never blocked. rslock.c builds the
+ * semaphore from a mutex and a condition variable instead.
+ */
+typedef struct RS_POSIX_SEM
+{
+    pthread_mutex_t mutex; ///< Guards count
+    pthread_cond_t cond;   ///< Signalled when count goes up
+    unsigned int count;    ///< Number of waits that can pass without blocking
+} RS_POSIX_SEM;
+typedef RS_POSIX_SEM * SEM_HANDLE;
+#else
 typedef sem_t * SEM_HANDLE;
+#endif
 
 #ifdef __cplusplus
 extern "C"

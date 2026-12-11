@@ -7,6 +7,7 @@
  * - PQsendBindPortal/PQsendExecutePortal/PQsendClosePortal: bad connection guard
  * - PQmakeEmptyPGresult with PGRES_PORTAL_SUSPENDED
  * - PQresStatus returns correct string for PGRES_PORTAL_SUSPENDED
+ * - portalFetchIneligibleReason: which executions use the portal path
  *
  * Note: Success paths (return 1) and full protocol message construction
  * require a live connection and are covered by integration tests.
@@ -15,6 +16,9 @@
 #include <gtest/gtest.h>
 #include <cstring>
 #include <cstdlib>
+#include <string>
+
+#include <rsodbc.h>  // SQL_CURSOR_* constants, portal helpers
 
 extern "C" {
 #include "libpq-fe.h"
@@ -482,4 +486,245 @@ TEST(PortalEligibilityTest, WithCTE_IntoAfterFrom_Eligible) {
 TEST(PortalEligibilityTest, SelectIntoAfterFrom_Eligible) {
     EXPECT_EQ(isQueryEligibleForPortalFetch(
         "SELECT * FROM into_results WHERE id > 0"), 1);
+}
+
+// ============================================================================
+// Execution eligibility for portal fetch (portalFetchIneligibleReason)
+//
+// Prepared (SQLPrepare + SQLExecute) and parameterized executions use the
+// portal path. Executions that cannot be served by one forward-only portal
+// keep the existing path.
+// ============================================================================
+
+namespace {
+
+/**
+ * @brief Inputs for one execution; defaults describe an eligible call.
+ */
+struct PortalExecution {
+    int useDeclareFetch = 1;
+    int functionCall = 0;
+    int catalogQuery = 0;
+    int multiInsert = 0;
+    int arrayBinding = 0;
+    int cursorType = SQL_CURSOR_FORWARD_ONLY;
+    const char *sql = "SELECT g FROM generate_series(1, 10) g WHERE g > $1";
+
+    /**
+     * @brief Run the eligibility check on the current inputs.
+     * @return 1 when the portal path may be used, otherwise 0
+     */
+    int Eligible() const {
+        return portalFetchIneligibleReason(useDeclareFetch, functionCall,
+                                           catalogQuery, multiInsert,
+                                           arrayBinding, cursorType,
+                                           isQueryEligibleForPortalFetch(sql)) == NULL;
+    }
+};
+
+} // namespace
+
+/** @brief A parameterized SELECT, the prepared-statement case, is eligible. */
+TEST(PortalExecutionEligibilityTest, ParameterizedSelect_Eligible) {
+    PortalExecution exec;
+    EXPECT_EQ(exec.Eligible(), 1);
+}
+
+/** @brief A SELECT without parameter markers stays eligible. */
+TEST(PortalExecutionEligibilityTest, SelectWithoutParams_Eligible) {
+    PortalExecution exec;
+    exec.sql = "SELECT 1";
+    EXPECT_EQ(exec.Eligible(), 1);
+}
+
+/** @brief Without UseDeclareFetch no execution uses the portal. */
+TEST(PortalExecutionEligibilityTest, UseDeclareFetchOff_NotEligible) {
+    PortalExecution exec;
+    exec.useDeclareFetch = 0;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief Several parameter sets give several results; one portal cannot hold them. */
+TEST(PortalExecutionEligibilityTest, ArrayBinding_NotEligible) {
+    PortalExecution exec;
+    exec.arrayBinding = 1;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief A multi-row INSERT rewrite is never a SELECT. */
+TEST(PortalExecutionEligibilityTest, MultiInsert_NotEligible) {
+    PortalExecution exec;
+    exec.multiInsert = 4;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief CALL keeps OUT parameter and refcursor handling on the existing path. */
+TEST(PortalExecutionEligibilityTest, FunctionCall_NotEligible) {
+    PortalExecution exec;
+    exec.functionCall = 1;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief Catalog queries post-process their whole result. */
+TEST(PortalExecutionEligibilityTest, CatalogQuery_NotEligible) {
+    PortalExecution exec;
+    exec.catalogQuery = 1;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief Portal Execute only moves forward. */
+TEST(PortalExecutionEligibilityTest, ScrollableCursor_NotEligible) {
+    PortalExecution exec;
+    exec.cursorType = SQL_CURSOR_STATIC;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief SQLExecute without a saved prepared command buffer falls back. */
+TEST(PortalExecutionEligibilityTest, MissingSql_NotEligible) {
+    PortalExecution exec;
+    exec.sql = nullptr;
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief The SQL text rules still apply to prepared statements. */
+TEST(PortalExecutionEligibilityTest, PreparedNonSelect_NotEligible) {
+    PortalExecution exec;
+    exec.sql = "INSERT INTO t VALUES ($1)";
+    EXPECT_EQ(exec.Eligible(), 0);
+}
+
+/** @brief A prepared statement name that fits is used unchanged. */
+TEST(PortalStatementNameTest, PreparedName_Fits_UsedAsIs) {
+    char buf[MAX_IDEN_LEN];
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf), "my_cursor", nullptr), 1);
+    EXPECT_STREQ(buf, "my_cursor");
+}
+
+/** @brief The longest cursor name SQLSetCursorName accepts (MAX_IDEN_LEN - 1) fits. */
+TEST(PortalStatementNameTest, PreparedName_MaxLength_Fits) {
+    char buf[MAX_IDEN_LEN];
+    std::string name(MAX_IDEN_LEN - 1, 'a');
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf), name.c_str(), nullptr), 1);
+    EXPECT_STREQ(buf, name.c_str());
+}
+
+/** @brief A name longer than the buffer is rejected, never cut short. */
+TEST(PortalStatementNameTest, PreparedName_TooLong_RejectedAndBufferEmptied) {
+    char buf[16];
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf),
+                                      "this_name_is_longer_than_the_buffer", nullptr), 0);
+    EXPECT_STREQ(buf, "");
+}
+
+/** @brief A name of exactly bufSize characters leaves no room for the NUL, so it is rejected. */
+TEST(PortalStatementNameTest, PreparedName_ExactlyBufferSize_Rejected) {
+    char buf[8];
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf), "12345678", nullptr), 0);
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf), "1234567", nullptr), 1);
+    EXPECT_STREQ(buf, "1234567");
+}
+
+/** @brief A direct execution gets a driver-owned name made from the handle address. */
+TEST(PortalStatementNameTest, DirectExecution_NameFromHandle) {
+    // No snprintf here: libpq's headers turn it into pg_snprintf, which the
+    // Windows test binary does not link. %p also prints differently per
+    // platform, so check the prefix and that the handle part is present.
+    char buf[64];
+    int dummy = 0;
+    const std::string prefix = "_rs_stmt_";
+    ASSERT_EQ(makePortalStatementName(buf, sizeof(buf), nullptr, &dummy), 1);
+    const std::string name(buf);
+    EXPECT_EQ(name.compare(0, prefix.size(), prefix), 0) << name;
+    EXPECT_GT(name.size(), prefix.size()) << name;
+}
+
+/** @brief Different handles never share a driver-owned statement name. */
+TEST(PortalStatementNameTest, DirectExecution_DifferentHandles_DifferentNames) {
+    char a[64];
+    char b[64];
+    int h1 = 0, h2 = 0;
+    ASSERT_EQ(makePortalStatementName(a, sizeof(a), nullptr, &h1), 1);
+    ASSERT_EQ(makePortalStatementName(b, sizeof(b), nullptr, &h2), 1);
+    EXPECT_STRNE(a, b);
+}
+
+/** @brief A buffer too small for even the driver-owned name is rejected. */
+TEST(PortalStatementNameTest, DirectExecution_BufferTooSmall_Rejected) {
+    char buf[4];
+    int dummy = 0;
+    EXPECT_EQ(makePortalStatementName(buf, sizeof(buf), nullptr, &dummy), 0);
+}
+
+/** @brief A NULL buffer or zero size is rejected without writing. */
+TEST(PortalStatementNameTest, InvalidBuffer_Rejected) {
+    char buf[4] = {'x', 'x', 'x', '\0'};
+    EXPECT_EQ(makePortalStatementName(nullptr, 10, "a", nullptr), 0);
+    EXPECT_EQ(makePortalStatementName(buf, 0, "a", nullptr), 0);
+    EXPECT_STREQ(buf, "xxx");
+}
+
+/** @brief Every exclusion has its own reason, and an eligible call has none. */
+TEST(PortalExecutionEligibilityTest, IneligibleReasonNamesTheRule) {
+    EXPECT_EQ(portalFetchIneligibleReason(1, 0, 0, 0, 0, SQL_CURSOR_FORWARD_ONLY, 1), nullptr);
+    EXPECT_STREQ(portalFetchIneligibleReason(0, 0, 0, 0, 0, SQL_CURSOR_FORWARD_ONLY, 1),
+                 "UseDeclareFetch is off");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 1, 0, 0, 0, SQL_CURSOR_FORWARD_ONLY, 1),
+                 "procedure or function call");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 0, 1, 0, 0, SQL_CURSOR_FORWARD_ONLY, 1),
+                 "catalog query");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 0, 0, 2, 0, SQL_CURSOR_FORWARD_ONLY, 1),
+                 "multi-row INSERT");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 0, 0, 0, 1, SQL_CURSOR_FORWARD_ONLY, 1),
+                 "more than one parameter set is bound (array binding)");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 0, 0, 0, 0, SQL_CURSOR_STATIC, 1),
+                 "cursor is not forward-only");
+    EXPECT_STREQ(portalFetchIneligibleReason(1, 0, 0, 0, 0, SQL_CURSOR_FORWARD_ONLY, 0),
+                 "statement is not a single SELECT or WITH query");
+}
+
+/**
+ * @brief A cursor with rows left on the server blocks another statement,
+ * under autocommit on and off. A fully read cursor or no cursor never blocks.
+ */
+TEST(PortalBlocksOtherExecutionTest, OnlyCursorWithRowsLeftBlocks) {
+    //                                    active  rowsLeft
+    EXPECT_EQ(portalBlocksOtherExecution(1,      1), 1);
+    EXPECT_EQ(portalBlocksOtherExecution(1,      0), 0) << "fully read: closed, not refused";
+    EXPECT_EQ(portalBlocksOtherExecution(0,      1), 0) << "no open cursor";
+    EXPECT_EQ(portalBlocksOtherExecution(0,      0), 0);
+}
+
+/** @brief Leading comments before SELECT or WITH no longer stop batched fetch. */
+TEST(PortalEligibilityTest, LeadingComment_Eligible) {
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* tableau */ SELECT a FROM t"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("-- note\nSELECT a FROM t"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("  /* a */ -- b\n /* c */\tSELECT 1"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* cte */ WITH x AS (SELECT 1) SELECT * FROM x"), 1);
+}
+
+/** @brief A query that starts with parentheses, such as a parenthesised UNION, is a SELECT. */
+TEST(PortalEligibilityTest, LeadingParenthesis_Eligible) {
+    EXPECT_EQ(isQueryEligibleForPortalFetch("(SELECT 1) UNION (SELECT 2)"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("((SELECT a FROM t))"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("( /* x */ SELECT 1)"), 1);
+}
+
+/** @brief SELECT followed directly by a non-identifier character is still a SELECT. */
+TEST(PortalEligibilityTest, SelectWithoutSpace_Eligible) {
+    EXPECT_EQ(isQueryEligibleForPortalFetch("select*from t"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("SELECT\"a\" FROM t"), 1);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("selectinto"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("select_x FROM t"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("SELECT"), 0);
+}
+
+/** @brief Skipping the prefix does not let statements that return no rows through. */
+TEST(PortalEligibilityTest, LeadingNoiseBeforeNonSelect_NotEligible) {
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* x */ INSERT INTO t VALUES (1)"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("-- x\nUPDATE t SET a = 1"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("(SELECT a INTO newtab FROM t)"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* x */ SELECT 1; SELECT 2"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* only a comment */"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("/* unterminated SELECT 1"), 0);
+    EXPECT_EQ(isQueryEligibleForPortalFetch("((("), 0);
 }

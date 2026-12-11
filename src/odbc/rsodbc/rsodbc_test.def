@@ -449,6 +449,9 @@ EXPORTS
 	PQresStatus
 	; Execution path helpers
 	isQueryEligibleForPortalFetch
+	makePortalStatementName
+	portalFetchIneligibleReason
+	portalBlocksOtherExecution
 	PQsendExecutePortalResume
 	PQprepareResultForResume
 	applyUseDeclareFetchExclusivity

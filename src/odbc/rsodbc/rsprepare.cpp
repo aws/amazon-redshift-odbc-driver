@@ -667,6 +667,11 @@ SQLRETURN  SQL_API RsPrepare::RS_SQLCloseCursor(RS_STMT_INFO *pStmt)
         libpqPortalClose(pStmt, TRUE);
     }
 
+    // Drop a cancel that SQLCancel left on a cursor it already closed
+    // (libpqCancelPortal), so it cannot reach the next result on this handle.
+    pStmt->iPortalCancelRequested = 0;
+    pStmt->iPortalEndedByTransaction = 0;
+
     releaseResults(pStmt);
     pStmt->iStatus = RS_CLOSE_STMT;
     releaseConnectionFromStatement(pStmt);
@@ -753,6 +758,14 @@ SQLRETURN  SQL_API RsPrepare::RS_SQLPrepare(SQLHSTMT phstmt,
         goto error; 
     }
 
+    // Another statement's UseDeclareFetch cursor with rows left refuses this
+    // prepare now, before the clean-up below sends anything to the server.
+    if(libpqRefuseIfConnectionBusy(pStmt, TRUE) == SQL_ERROR)
+    {
+        rc = SQL_ERROR;
+        goto error;
+    }
+
     // Save the flag before clean-up
     if(iSQLPrepareW)
     {
@@ -820,6 +833,14 @@ SQLRETURN  SQL_API RsPrepare::RS_SQLPrepare(SQLHSTMT phstmt,
     {
         pszCmd = pStmt->pCmdBuf->pBuf;
     }
+
+    // Decide now whether this text may later use UseDeclareFetch: pCmdBuf can
+    // point at the application's own buffer, which ODBC lets it reuse or free
+    // once SQLPrepare returns, so SQLExecute must not read the text again.
+    // Only with UseDeclareFetch on: with it off nothing is parsed or logged.
+    pStmt->iPreparedSingleQuery = pStmt->phdbc->pConnectProps->iUseDeclareFetch
+                                      ? isQueryEligibleForPortalFetch(pszCmd)
+                                      : 0;
 
     rc = libpqPrepare(pStmt, pszCmd);
 
