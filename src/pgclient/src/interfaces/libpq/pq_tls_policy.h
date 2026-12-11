@@ -56,6 +56,115 @@ pq_should_send_sni(const char *user_value, const char *host)
              strchr(host, ':') != NULL);
 }
 
+/** @brief How a use_system_trust_store value was read. */
+typedef enum
+{
+    PQ_SYSTEM_TRUST_STORE_DEFAULT = 0,  /* unset or empty: on */
+    PQ_SYSTEM_TRUST_STORE_ON,           /* on */
+    PQ_SYSTEM_TRUST_STORE_OFF,          /* off */
+    PQ_SYSTEM_TRUST_STORE_UNRECOGNISED  /* anything else; off */
+} pq_system_trust_store_setting;
+
+/* True when value equals one of the lowercase literals in list, ignoring ASCII case. */
+static inline int
+pq_trust_store_in_list(const char *value, const char *const *list, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+    {
+        const char *v = value;
+        const char *lit = list[i];
+
+        while (*v != '\0' && *lit != '\0' &&
+               ((*v >= 'A' && *v <= 'Z') ? (char) (*v - 'A' + 'a') : *v) == *lit)
+        {
+            v++;
+            lit++;
+        }
+        if (*v == '\0' && *lit == '\0')
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Classify a value. "1", "true", "on" (any casing) are on; "0", "false",
+ *        "off" are off; NULL and "" are the default (on); anything else is
+ *        unrecognised (treated as off).
+ */
+static inline pq_system_trust_store_setting
+pq_parse_system_trust_store(const char *user_value)
+{
+    static const char *const on_values[] = {"1", "true", "on"};
+    static const char *const off_values[] = {"0", "false", "off"};
+
+    if (user_value == NULL || user_value[0] == '\0')
+        return PQ_SYSTEM_TRUST_STORE_DEFAULT;
+    if (pq_trust_store_in_list(user_value, on_values, sizeof(on_values) / sizeof(on_values[0])))
+        return PQ_SYSTEM_TRUST_STORE_ON;
+    if (pq_trust_store_in_list(user_value, off_values, sizeof(off_values) / sizeof(off_values[0])))
+        return PQ_SYSTEM_TRUST_STORE_OFF;
+    return PQ_SYSTEM_TRUST_STORE_UNRECOGNISED;
+}
+
+/** @brief How an allow_self_signed_cert value was read. */
+typedef enum
+{
+    PQ_SELF_SIGNED_OFF = 0,      /* unset, empty or off */
+    PQ_SELF_SIGNED_ON,           /* on */
+    PQ_SELF_SIGNED_UNRECOGNISED  /* anything else; off */
+} pq_self_signed_setting;
+
+/* True when value equals one of the lowercase literals, ignoring ASCII case. */
+static inline int
+pq_self_signed_in_list(const char *value, const char *const *list, size_t count)
+{
+    size_t i;
+
+    for (i = 0; i < count; i++)
+    {
+        const char *v = value;
+        const char *lit = list[i];
+
+        while (*v != '\0' && *lit != '\0' &&
+               ((*v >= 'A' && *v <= 'Z') ? (char) (*v - 'A' + 'a') : *v) == *lit)
+        {
+            v++;
+            lit++;
+        }
+        if (*v == '\0' && *lit == '\0')
+            return 1;
+    }
+    return 0;
+}
+
+/**
+ * @brief Classify a value. "1", "true", "on" (any casing) are on; "0", "false",
+ *        "off", NULL and "" are off; anything else is unrecognised (treated as off).
+ */
+static inline pq_self_signed_setting
+pq_parse_allow_self_signed(const char *user_value)
+{
+    static const char *const on_values[] = {"1", "true", "on"};
+    static const char *const off_values[] = {"0", "false", "off"};
+
+    if (user_value == NULL || user_value[0] == '\0')
+        return PQ_SELF_SIGNED_OFF;
+    if (pq_self_signed_in_list(user_value, on_values, sizeof(on_values) / sizeof(on_values[0])))
+        return PQ_SELF_SIGNED_ON;
+    if (pq_self_signed_in_list(user_value, off_values, sizeof(off_values) / sizeof(off_values[0])))
+        return PQ_SELF_SIGNED_OFF;
+    return PQ_SELF_SIGNED_UNRECOGNISED;
+}
+
+/** @brief 1 only for an explicit on value. */
+static inline int
+pq_should_allow_self_signed(const char *user_value)
+{
+    return pq_parse_allow_self_signed(user_value) == PQ_SELF_SIGNED_ON;
+}
+
 /**
  * @brief Minimum TLS protocol version the driver should negotiate.
  *

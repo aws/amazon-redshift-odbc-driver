@@ -4,6 +4,7 @@ EXPORTS
 	RS_appendSuppliedCredentialsToConnStr
 	RS_copyDriverConnectInput
 	RS_copyDriverConnectInputW
+	RS_buildDriverConnectOutput
 	?resetConnectProps@RS_CONN_INFO@@QEAAXXZ
 	SQLAllocConnect 
 	SQLAllocEnv 
@@ -259,6 +260,8 @@ EXPORTS
 	zpq_deserialize_compressors
 	zpq_serialize_compressors
 	zpq_parse_compression_setting
+	pq_win_check_chain_revocation
+	pq_load_sslcrl_crls
 	makeNullTerminatedStr
 	makeNullTerminateIntVal
 	getRsVal
@@ -429,6 +432,9 @@ EXPORTS
 	?readEncryptionMethod@RS_CONN_INFO@@SAHPEBD@Z
 	; RS_SQLGetPrivateProfileString(): C linkage, undecorated. SslModeDsnTest reads a DSN value back with it.
 	RS_SQLGetPrivateProfileString
+	; Windows store reader cores (C linkage): WindowsSystemStoreTest runs them on in-memory stores.
+	pq_win_verify_chain
+	pq_win_free_chain
 	; parseConnectionString(const std::string&)
 	?parseConnectionString@@YA?AV?$map@V?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@V12@V?$function@$$A6A_NAEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@0@Z@2@V?$allocator@U?$pair@$$CBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@V12@@std@@@2@@std@@AEBV?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@2@@Z
 	; Portal management API (libpq)

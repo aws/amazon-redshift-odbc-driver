@@ -70,6 +70,7 @@ typedef SOCKET RS_SOCKET;
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <signal.h>
 #include <unistd.h>
 #define RS_MKDIR(p) mkdir((p), 0700)
 #define RS_RMDIR(p) rmdir(p)
@@ -428,10 +429,15 @@ inline bool addExtension(X509 *cert, X509V3_CTX *ctx, int nid, const char *value
  * @param issuer The signing CA, or NULL for a self-signed certificate.
  * @param issuerKey The issuer's key, or NULL to sign with key.
  * @param subjectAltName NULL makes a CA; otherwise the leaf's subjectAltName.
+ * @param expired When true the validity period ended a day ago.
+ * @param serverUsable For a CA (subjectAltName NULL): also allow the key to sign handshakes, so
+ *        the certificate can be served as a server certificate.
+ * @param leafKeyUsage For a leaf (subjectAltName set): a keyUsage value, or NULL for none.
  * @return The certificate, which the caller frees, or NULL on failure.
  */
 inline X509 *newCert(EVP_PKEY *key, const std::string &commonName, X509 *issuer,
-                     EVP_PKEY *issuerKey, const char *subjectAltName)
+                     EVP_PKEY *issuerKey, const char *subjectAltName, bool expired = false,
+                     bool serverUsable = false, const char *leafKeyUsage = NULL)
 {
     static long serial = 1;
     X509 *cert = X509_new();
@@ -442,8 +448,8 @@ inline X509 *newCert(EVP_PKEY *key, const std::string &commonName, X509 *issuer,
     X509_NAME *subject = X509_get_subject_name(cert);
     bool ok = X509_set_version(cert, 2) == 1 &&
               ASN1_INTEGER_set(X509_get_serialNumber(cert), serial++) == 1 &&
-              X509_gmtime_adj(X509_getm_notBefore(cert), -3600) != NULL &&
-              X509_gmtime_adj(X509_getm_notAfter(cert), 2 * 24 * 3600) != NULL &&
+              X509_gmtime_adj(X509_getm_notBefore(cert), expired ? -2 * 24 * 3600 : -3600) != NULL &&
+              X509_gmtime_adj(X509_getm_notAfter(cert), expired ? -24 * 3600 : 2 * 24 * 3600) != NULL &&
               X509_set_pubkey(cert, key) == 1 &&
               X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC,
                                          (const unsigned char *)commonName.c_str(),
@@ -458,11 +464,14 @@ inline X509 *newCert(EVP_PKEY *key, const std::string &commonName, X509 *issuer,
         if (subjectAltName == NULL)
         {
             ok = addExtension(cert, &ctx, NID_basic_constraints, "critical,CA:TRUE") &&
-                 addExtension(cert, &ctx, NID_key_usage, "critical,keyCertSign,cRLSign");
+                 addExtension(cert, &ctx, NID_key_usage,
+                              serverUsable ? "critical,digitalSignature,keyEncipherment,keyCertSign"
+                                           : "critical,keyCertSign,cRLSign");
         }
         else
         {
-            ok = addExtension(cert, &ctx, NID_subject_alt_name, subjectAltName);
+            ok = addExtension(cert, &ctx, NID_subject_alt_name, subjectAltName) &&
+                 (leafKeyUsage == NULL || addExtension(cert, &ctx, NID_key_usage, leafKeyUsage));
         }
     }
     if (!ok || X509_sign(cert, issuerKey != NULL ? issuerKey : key, EVP_sha256()) <= 0)
@@ -889,8 +898,25 @@ enum ServeResult
     SERVE_TLS_REJECTED        // records that the client rejected the TLS certificate
 };
 
+#ifdef WIN32
+/** @brief Starts Winsock once per process. @return true when it is ready. */
+inline bool winsockReady()
+{
+    static const bool ready = []() {
+        WSADATA data;
+        return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    }();
+    return ready;
+}
+#endif
+
 // Serves one TLS connection on a background thread after refusing any plaintext startup.
-// certMode: "matching", "mismatched" (valid chain, wrong name) or "untrusted" (unknown CA).
+// certMode: "matching", "mismatched" (valid chain, wrong name), "untrusted" (unknown CA),
+// "untrusted_with_ca" (unknown CA, which the server also sends),
+// "selfsigned" (the leaf signs itself and is also the CA file served), or a variant:
+// "selfsigned_mismatched" (wrong name), "selfsigned_expired", "selfsigned_badsig"
+// (corrupted signature), "selfsigned_ca" (CA:TRUE) and "selfsigned_nocertsign" (keyUsage
+// without keyCertSign, which AWS-LC reports as error 20, not 18).
 class FakeEndpoint
 {
 public:
@@ -913,18 +939,44 @@ public:
           m_sendInvalidTlsData(sendInvalidTlsData),
           m_rejectAuthentication(rejectAuthentication)
     {
+#ifndef _WIN32
+        // A client that hung up gives a write error, not a crash.
+        signal(SIGPIPE, SIG_IGN);
+#endif
 #ifdef WIN32
-        static const bool winsockReady = []() {
-            WSADATA data;
-            return WSAStartup(MAKEWORD(2, 2), &data) == 0;
-        }();
-        if (!winsockReady)
+        if (!winsockReady())
         {
             m_startupOutput = "WSAStartup failed";
             return;
         }
 #endif
         if (!makeCertificates(certMode) || !listenOnLoopback())
+        {
+            return;
+        }
+        m_thread = std::thread([this]() { serveOnce(); });
+    }
+
+    /**
+     * @brief Serves a chain the caller minted, for tests that need certificates
+     *        the built-in modes don't make (e.g. with CRL distribution points).
+     *        Nothing passed in is taken over; the caller still frees it.
+     * @param leafKey The server certificate's key.
+     * @param leaf The server certificate.
+     * @param intermediates Sent after the leaf, in order; may be empty.
+     * @param anchor Written to caFile() for the client to trust.
+     */
+    FakeEndpoint(EVP_PKEY *leafKey, X509 *leaf, const std::vector<X509 *> &intermediates,
+                 X509 *anchor)
+    {
+#ifdef WIN32
+        if (!winsockReady())
+        {
+            m_startupOutput = "WSAStartup failed";
+            return;
+        }
+#endif
+        if (!useChain(leafKey, leaf, intermediates, anchor) || !listenOnLoopback())
         {
             return;
         }
@@ -1026,8 +1078,15 @@ private:
     {
         static int next = 0;
         const std::string tag = std::to_string((long)RS_GETPID()) + "_" + std::to_string(next++);
-        const bool untrusted = strcmp(certMode, "untrusted") == 0;
-        const bool mismatched = strcmp(certMode, "mismatched") == 0;
+        const bool sendsItsCa = strcmp(certMode, "untrusted_with_ca") == 0;
+        const bool untrusted = strcmp(certMode, "untrusted") == 0 || sendsItsCa;
+        const bool selfSigned = strncmp(certMode, "selfsigned", 10) == 0;
+        const bool expiredLeaf = strcmp(certMode, "selfsigned_expired") == 0;
+        const bool badSignature = strcmp(certMode, "selfsigned_badsig") == 0;
+        const bool caShaped = strcmp(certMode, "selfsigned_ca") == 0;
+        const bool noCertSign = strcmp(certMode, "selfsigned_nocertsign") == 0;
+        const bool mismatched = strcmp(certMode, "mismatched") == 0 ||
+                                strcmp(certMode, "selfsigned_mismatched") == 0;
 
         EVP_PKEY *caKey = newKey();
         EVP_PKEY *signerKey = untrusted ? newKey() : NULL;
@@ -1041,9 +1100,24 @@ private:
         const std::string san = mismatched ? std::string("DNS:") + WRONG_NAME
                                            : std::string("DNS:") + GOOD_NAME + ",IP:127.0.0.1";
         X509 *leaf = (leafKey && signer)
-                         ? newCert(leafKey, mismatched ? WRONG_NAME : GOOD_NAME, signer,
-                                   untrusted ? signerKey : caKey, san.c_str())
+                         ? (selfSigned ? newCert(leafKey, mismatched ? WRONG_NAME : GOOD_NAME, NULL,
+                                                 NULL, caShaped ? NULL : san.c_str(), expiredLeaf, caShaped,
+                                                 noCertSign ? "critical,digitalSignature,keyEncipherment" : NULL)
+                                       : newCert(leafKey, mismatched ? WRONG_NAME : GOOD_NAME, signer,
+                                                 untrusted ? signerKey : caKey, san.c_str()))
                          : NULL;
+
+        if (leaf != NULL && badSignature)
+        {
+            // Flip a signature byte so it no longer verifies.
+            const ASN1_BIT_STRING *sig = NULL;
+            const X509_ALGOR *alg = NULL;
+            X509_get0_signature(&sig, &alg, leaf);
+            if (sig != NULL && sig->length > 0)
+            {
+                const_cast<ASN1_BIT_STRING *>(sig)->data[0] ^= 0xFF;
+            }
+        }
 
         bool ok = ca != NULL && leaf != NULL;
         if (!ok)
@@ -1052,21 +1126,14 @@ private:
         }
         if (ok)
         {
-            // BIO, not FILE *: on Windows a FILE * from another C runtime crashes OpenSSL.
-            m_caFile = uniquePath("rsodbc_fake_ca_") + ".crt";
-            BIO *out = BIO_new_file(m_caFile.c_str(), "w");
-            ok = out != NULL && PEM_write_bio_X509(out, ca) == 1;
-            BIO_free(out);
-            if (!ok)
-            {
-                m_startupOutput = "could not write " + m_caFile;
-            }
+            ok = writeCaFile(selfSigned ? leaf : ca);
         }
         if (ok)
         {
             m_ctx = SSL_CTX_new(TLS_server_method());
             ok = m_ctx != NULL && SSL_CTX_use_certificate(m_ctx, leaf) == 1 &&
-                 SSL_CTX_use_PrivateKey(m_ctx, leafKey) == 1;
+                 SSL_CTX_use_PrivateKey(m_ctx, leafKey) == 1 &&
+                 (!sendsItsCa || SSL_CTX_add1_chain_cert(m_ctx, signer) == 1);
             if (!ok)
             {
                 m_startupOutput = opensslError("could not set up the TLS context");
@@ -1082,6 +1149,55 @@ private:
         EVP_PKEY_free(leafKey);
         EVP_PKEY_free(signerKey);
         EVP_PKEY_free(caKey);
+        return ok;
+    }
+
+    /**
+     * @brief Writes the CA to a new PEM file named in m_caFile.
+     * @return true on success; otherwise m_startupOutput says why.
+     */
+    bool writeCaFile(X509 *ca)
+    {
+        // BIO, not FILE *: on Windows a FILE * from another C runtime crashes OpenSSL.
+        m_caFile = uniquePath("rsodbc_fake_ca_") + ".crt";
+        BIO *out = BIO_new_file(m_caFile.c_str(), "w");
+        const bool ok = out != NULL && PEM_write_bio_X509(out, ca) == 1;
+        BIO_free(out);
+        if (!ok)
+        {
+            m_startupOutput = "could not write " + m_caFile;
+        }
+        return ok;
+    }
+
+    /**
+     * @brief Writes anchor to m_caFile and sets up the TLS context to serve leaf
+     *        followed by intermediates.
+     * @return true on success; otherwise m_startupOutput says why.
+     */
+    bool useChain(EVP_PKEY *leafKey, X509 *leaf, const std::vector<X509 *> &intermediates,
+                  X509 *anchor)
+    {
+        if (leafKey == NULL || leaf == NULL || anchor == NULL)
+        {
+            m_startupOutput = "useChain: missing leaf, key or anchor";
+            return false;
+        }
+        if (!writeCaFile(anchor))
+        {
+            return false;
+        }
+        m_ctx = SSL_CTX_new(TLS_server_method());
+        bool ok = m_ctx != NULL && SSL_CTX_use_certificate(m_ctx, leaf) == 1 &&
+             SSL_CTX_use_PrivateKey(m_ctx, leafKey) == 1;
+        for (X509 *cert : intermediates)
+        {
+            ok = ok && SSL_CTX_add1_chain_cert(m_ctx, cert) == 1;
+        }
+        if (!ok)
+        {
+            m_startupOutput = opensslError("could not set up the TLS context");
+        }
         return ok;
     }
 
@@ -1426,26 +1542,31 @@ struct Attempt
  * @param extra More attributes, each starting with ';'.
  * @param entryPoint Which entry point to call; by default the one a driver manager would.
  * @param supplyCaFile When true (default) the endpoint's CA is passed as CaFile.
+ * @param reuseDbc A connection handle to connect with and keep, or SQL_NULL_HDBC (default) to
+ *        use a new one that is freed afterwards.
  * @return What the attempt returned and logged.
  */
 inline Attempt connectTo(const std::string &driverClause, const std::string &host,
                          const FakeEndpoint &endpoint, const std::string &extra,
                          EntryPoint entryPoint = ENTRY_POINT_NATIVE,
-                         bool supplyCaFile = true)
+                         bool supplyCaFile = true, SQLHDBC reuseDbc = SQL_NULL_HDBC)
 {
     Attempt attempt;
 
     SQLHENV env = SQL_NULL_HENV;
-    SQLHDBC dbc = SQL_NULL_HDBC;
-    if (SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env) != SQL_SUCCESS)
+    SQLHDBC dbc = reuseDbc;
+    if (dbc == SQL_NULL_HDBC)
     {
-        return attempt;
-    }
-    SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)SQL_OV_ODBC3, 0);
-    if (SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc) != SQL_SUCCESS)
-    {
-        SQLFreeHandle(SQL_HANDLE_ENV, env);
-        return attempt;
+        if (SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env) != SQL_SUCCESS)
+        {
+            return attempt;
+        }
+        SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)SQL_OV_ODBC3, 0);
+        if (SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc) != SQL_SUCCESS)
+        {
+            SQLFreeHandle(SQL_HANDLE_ENV, env);
+            return attempt;
+        }
     }
 
     // A tolerated mismatch is reported only in the driver log. 6 is TRACE, the most verbose.
@@ -1530,8 +1651,11 @@ inline Attempt connectTo(const std::string &driverClause, const std::string &hos
     }
 
     SQLDisconnect(dbc);
-    SQLFreeHandle(SQL_HANDLE_DBC, dbc);
-    SQLFreeHandle(SQL_HANDLE_ENV, env);
+    if (reuseDbc == SQL_NULL_HDBC)
+    {
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+        SQLFreeHandle(SQL_HANDLE_ENV, env);
+    }
     if (!logDir.empty())
     {
         shutdownLogging();

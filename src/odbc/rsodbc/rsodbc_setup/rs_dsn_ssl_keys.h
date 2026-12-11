@@ -243,4 +243,29 @@ rs_dsn_ssl_key_is_named(const char *attr, int ssl_mode_named,
 	return 1;
 }
 
+/* True for "1", "true" or "on" (any casing), and for no value, which the driver treats as
+ * on. A typo is false, so saving the dialog writes "0". */
+static int
+rs_dsn_value_is_on(const char *val)
+{
+	return val == NULL || val[0] == '\0' ||
+		(_stricmp(val, "1") == 0 || _stricmp(val, "true") == 0 || _stricmp(val, "on") == 0);
+}
+
+/* Value the dialog saves for UseSystemTrustStore: empty (the default, on) when ticked, "0" when not.
+ * Saving the default as empty leaves the choice to the driver default. */
+static const char *
+rs_dsn_system_trust_store_save_value(int ticked)
+{
+	return ticked ? "" : "0";
+}
+
+/* True only for "1", "true" or "on" (any casing); no value is false. For options that are
+ * off by default. */
+static int
+rs_dsn_value_is_explicitly_on(const char *val)
+{
+	return val != NULL && val[0] != '\0' && rs_dsn_value_is_on(val);
+}
+
 #endif /* RS_DSN_SSL_KEYS_H */

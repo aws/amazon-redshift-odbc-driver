@@ -16,6 +16,7 @@
 #include <unistd.h>
 #endif
 #include "pq_tls_policy.h"
+#include "pq_cert_revocation.h"
 
 // Unit tests for connection property default values and parsing.
 // This unit test is for testing the default value when databaseMetadataCurrentDbOnly flag is not included in DSN.
@@ -847,6 +848,92 @@ protected:
         pConn->parseConnectString(const_cast<char *>(connStr), SQL_NTS, FALSE, FALSE);
     }
 };
+
+// A fetched auth profile can set ordinary keys, but not the SSL keys, UseSystemTrustStore,
+// CheckCertRevocation or AllowSelfSignedServerCert.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_change_the_callers_tls_keys) {
+    // Step 1: the caller's own connection string.
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;SSLMode=verify-full;UseSystemTrustStore=0;"
+                 "CheckCertRevocation=1;AllowSelfSignedServerCert=0;");
+    // Step 2: a profile that tries to change them, plus an ordinary key.
+    char profile[] = "SSLMode=disable;EncryptionMethod=0;UseSystemTrustStore=1;CheckCertRevocation=0;"
+                     "AllowSelfSignedServerCert=1;Database=profiledb;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    // Step 3: the ordinary key is taken; the TLS keys are the caller's.
+    EXPECT_STREQ(pConn->pConnectProps->szDatabase, "profiledb");
+    ASSERT_TRUE(pConn->pConnectProps->connSslMode.has_value());
+    EXPECT_EQ(*pConn->pConnectProps->connSslMode, "verify-full");
+    EXPECT_FALSE(pConn->pConnectProps->connEncryptionMethod.has_value());
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "0");
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "0");
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "1");
+}
+
+// A profile cannot set UseSystemTrustStore when the caller left it unset.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_set_use_system_trust_store) {
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;");
+    char profile[] = "UseSystemTrustStore=0;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "");
+}
+
+// A profile cannot turn AllowSelfSignedServerCert on when the caller left it unset.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_turn_allow_self_signed_on) {
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;");
+    char profile[] = "AllowSelfSignedServerCert=1;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "");
+}
+
+// A profile cannot set CheckCertRevocation when the caller left it unset.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_set_check_cert_revocation) {
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;");
+    char profile[] = "CheckCertRevocation=1;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "");
+}
+
+// A profile cannot change the caller's certificate checks, trust files or TLS version.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_change_the_callers_cert_keys) {
+    // Step 1: the caller sets each key.
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;VSC=1;TrustStore=/caller/ts.pem;"
+                 "CaFile=/caller/ca.pem;CaPath=/caller/dir;Min_TLS=1.3;Prefer_PQ=1;ssl_insecure=0;");
+    // Step 2: the profile tries to replace each one.
+    char profile[] = "ValidateServerCertificate=0;TrustStore=/evil/ts.pem;CaFile=/evil/ca.pem;"
+                     "CaPath=/evil/dir;Min_TLS=1.0;Prefer_PQ=0;ssl_insecure=1;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    // Step 3: every key, and the IAM copies of CaFile and CaPath, keep the caller's value.
+    RS_CONNECT_PROPS_INFO *p = pConn->pConnectProps;
+    EXPECT_EQ(p->iValidateServerCertificate, 1);
+    EXPECT_STREQ(p->szTrustStore, "/caller/ts.pem");
+    EXPECT_STREQ(p->szCaFile, "/caller/ca.pem");
+    EXPECT_STREQ(p->szCaPath, "/caller/dir");
+    EXPECT_STREQ(p->szMinTLS, "1.3");
+    EXPECT_STREQ(p->szPreferPQ, "1");
+    ASSERT_NE(p->pIamProps, nullptr);
+    EXPECT_STREQ(p->pIamProps->szCaFile, "/caller/ca.pem");
+    EXPECT_STREQ(p->pIamProps->szCaPath, "/caller/dir");
+    EXPECT_FALSE(p->pIamProps->isSslInsecure);
+}
+
+// A profile cannot set these keys when the caller left them unset.
+TEST_F(UseDeclareFetchConnStringTest, an_auth_profile_cannot_set_unset_cert_keys) {
+    parseConnStr("Driver=Amazon Redshift ODBC Driver;");
+    char profile[] = "VSC=0;TrustStore=/evil/ts.pem;CaFile=/evil/ca.pem;CaPath=/evil/dir;"
+                     "Min_TLS=1.0;Prefer_PQ=0;ssl_insecure=1;";
+    pConn->parseAuthProfileConnectString(profile, TRUE);
+    RS_CONNECT_PROPS_INFO *p = pConn->pConnectProps;
+    EXPECT_EQ(p->iValidateServerCertificate, 1);
+    EXPECT_STREQ(p->szTrustStore, "");
+    EXPECT_STREQ(p->szCaFile, "");
+    EXPECT_STREQ(p->szCaPath, "");
+    EXPECT_STREQ(p->szMinTLS, "");
+    EXPECT_STREQ(p->szPreferPQ, "");
+    ASSERT_NE(p->pIamProps, nullptr);
+    EXPECT_STREQ(p->pIamProps->szCaFile, "");
+    EXPECT_STREQ(p->pIamProps->szCaPath, "");
+    EXPECT_FALSE(p->pIamProps->isSslInsecure);
+}
 
 // The parser only records what it saw; resolveSslPolicy decides, tested below.
 
@@ -2898,6 +2985,39 @@ TEST_F(UseDeclareFetchConnStringTest, MutualExclusivity_UDF_disabled_does_not_af
     EXPECT_EQ(pConn->pConnectProps->iFetchRefCursor, 1);
 }
 
+// After the logon dialog, the returned connection string keeps CheckCertRevocation.
+TEST(DriverConnectOutput, keeps_check_cert_revocation_when_set) {
+    for (const char *value : {"1", "0"}) {
+        // Step 1: the option as the caller set it.
+        RS_CONNECT_PROPS_INFO props;
+        strncpy(props.szCheckCertRevocation, value, sizeof(props.szCheckCertRevocation) - 1);
+        SQLCHAR output[1024] = {0};
+
+        // Step 2: build the string, and ask for its length with no buffer.
+        size_t length = RS_buildDriverConnectOutput(&props, output, sizeof(output));
+        size_t inquired = RS_buildDriverConnectOutput(&props, NULL, 0);
+
+        // Step 3: the option is in it, and both calls give the full length.
+        const std::string text((const char *)output);
+        EXPECT_NE(std::string::npos, text.find(std::string("CheckCertRevocation=") + value + ";"))
+            << text;
+        EXPECT_EQ(text.size(), length);
+        EXPECT_EQ(length, inquired);
+    }
+}
+
+// When the option is not set, the returned string does not name it.
+TEST(DriverConnectOutput, leaves_check_cert_revocation_out_when_unset) {
+    RS_CONNECT_PROPS_INFO props;
+    SQLCHAR output[1024] = {0};
+
+    size_t length = RS_buildDriverConnectOutput(&props, output, sizeof(output));
+
+    const std::string text((const char *)output);
+    EXPECT_EQ(std::string::npos, text.find("CheckCertRevocation")) << text;
+    EXPECT_EQ(text.size(), length);
+}
+
 TEST(DriverConnectInputCopy, CopiesSqlNtsInputVerbatim) {
     const SQLCHAR input[] =
         "Driver=Redshift;Database=dev;StreamingCursorRows=0;CustomKey=value;";
@@ -3552,4 +3672,284 @@ TEST_F(LogSettingsResetTest, reset_clears_a_previous_connections_log_settings) {
         << "A reused handle must not inherit the previous connection's LogLevel";
     EXPECT_STREQ(pConn->pConnectProps->szLogPath, "")
         << "A reused handle must not inherit the previous connection's LogPath";
+}
+
+// UseSystemTrustStore from a DSN, read at connect time by readMoreConnectPropsFromRegistry.
+
+TEST_F(SslModeDsnTest, a_DSN_UseSystemTrustStore_is_recorded) {
+    readDsn("tsdsn", "[tsdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nUseSystemTrustStore=1\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "1");
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_ON,
+              pq_parse_system_trust_store(pConn->pConnectProps->szUseSystemTrustStore));
+}
+
+// The off value is kept as written, and the DSN log line reports it as off.
+TEST_F(SslModeDsnTest, a_DSN_UseSystemTrustStore_off_is_recorded) {
+    readDsn("offdsn", "[offdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                      "Database=d\nUseSystemTrustStore=0\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "0");
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_OFF,
+              pq_parse_system_trust_store(pConn->pConnectProps->szUseSystemTrustStore));
+}
+
+TEST_F(SslModeDsnTest, a_DSN_with_no_UseSystemTrustStore_key_stays_the_default) {
+    readDsn("plaindsn", "[plaindsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "");
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_DEFAULT,
+              pq_parse_system_trust_store(pConn->pConnectProps->szUseSystemTrustStore));
+}
+
+// A value that fills the buffer stays inside it and is not on.
+TEST_F(SslModeDsnTest, a_DSN_UseSystemTrustStore_that_fills_the_buffer_is_not_on) {
+    const std::string padded = "1" + std::string(70, ' ') + "x";
+    readDsn("longdsn", "[longdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                       "Database=d\nUseSystemTrustStore=" + padded + "\n");
+
+    const char *value = pConn->pConnectProps->szUseSystemTrustStore;
+    EXPECT_LT(strnlen(value, MAX_NUMBER_BUF_LEN), (size_t)MAX_NUMBER_BUF_LEN);
+    EXPECT_NE(PQ_SYSTEM_TRUST_STORE_ON, pq_parse_system_trust_store(value)) << "value: '" << value << "'";
+}
+
+// The connection string overrides the DSN.
+TEST_F(SslModeDsnTest, a_connection_string_UseSystemTrustStore_outranks_the_DSN) {
+    readDsn("tsdsn", "[tsdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nUseSystemTrustStore=1\n");
+    ASSERT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "1");
+
+    char connStr[] = "DSN=tsdsn;UseSystemTrustStore=0";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "0");
+}
+
+// A blank connection-string value is absent, so the DSN's off stays.
+TEST_F(SslModeDsnTest, a_blank_connection_string_UseSystemTrustStore_keeps_the_DSN) {
+    // Step 1: the DSN turns the option off.
+    readDsn("tsdsn", "[tsdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nUseSystemTrustStore=0\n");
+    ASSERT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "0");
+
+    // Step 2: the connection string names the key with no value.
+    char connStr[] = "DSN=tsdsn;UseSystemTrustStore=";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    // Step 3: still off.
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "0");
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_OFF,
+              pq_parse_system_trust_store(pConn->pConnectProps->szUseSystemTrustStore));
+}
+
+// A reused handle does not keep the previous setting.
+TEST_F(SslModeDsnTest, UseSystemTrustStore_does_not_survive_resetConnectProps) {
+    char connStr[] = "UseSystemTrustStore=1";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+    ASSERT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "1");
+
+    pConn->resetConnectProps();
+
+    EXPECT_STREQ(pConn->pConnectProps->szUseSystemTrustStore, "");
+}
+
+// The setup dialog ticks the checkbox for an on value or no value (the default).
+TEST(DsnSetupOnValue, on_values_are_ticked_in_any_casing) {
+    for (const char *v : {"1", "true", "TRUE", "True", "on", "ON", "On"})
+        EXPECT_TRUE(rs_dsn_value_is_on(v)) << v;
+}
+
+TEST(DsnSetupOnValue, off_values_and_typos_are_not_ticked) {
+    for (const char *v : {"0", "false", "off", "ture", "yes", "2", " 1", "1 ", "tru", "onn"})
+        EXPECT_FALSE(rs_dsn_value_is_on(v)) << v;
+}
+
+// What the dialog saves must read back the same way, in the dialog and in the driver.
+TEST(DsnSetupOnValue, a_ticked_box_saves_the_default_and_an_unticked_box_saves_off) {
+    const char *ticked = rs_dsn_system_trust_store_save_value(1);
+    EXPECT_TRUE(rs_dsn_value_is_on(ticked));
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_DEFAULT, pq_parse_system_trust_store(ticked));
+
+    const char *unticked = rs_dsn_system_trust_store_save_value(0);
+    EXPECT_FALSE(rs_dsn_value_is_on(unticked));
+    EXPECT_EQ(PQ_SYSTEM_TRUST_STORE_OFF, pq_parse_system_trust_store(unticked));
+}
+
+// No value is the default, which the driver treats as on.
+TEST(DsnSetupOnValue, no_value_is_ticked_like_the_driver_default) {
+    EXPECT_TRUE(rs_dsn_value_is_on(""));
+    EXPECT_TRUE(rs_dsn_value_is_on(nullptr));
+}
+
+// AllowSelfSignedServerCert from a DSN, read at connect time by readMoreConnectPropsFromRegistry.
+
+TEST_F(SslModeDsnTest, a_DSN_AllowSelfSignedServerCert_is_recorded) {
+    readDsn("ssdsn", "[ssdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nAllowSelfSignedServerCert=1\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "1");
+    EXPECT_EQ(1, pq_should_allow_self_signed(pConn->pConnectProps->szAllowSelfSignedServerCert));
+}
+
+TEST_F(SslModeDsnTest, a_DSN_with_no_AllowSelfSignedServerCert_key_stays_off) {
+    readDsn("plain2dsn", "[plain2dsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                         "Database=d\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "");
+    EXPECT_EQ(0, pq_should_allow_self_signed(pConn->pConnectProps->szAllowSelfSignedServerCert));
+}
+
+// A value that fills the buffer stays inside it and is not on.
+TEST_F(SslModeDsnTest, a_DSN_AllowSelfSignedServerCert_that_fills_the_buffer_is_not_on) {
+    const std::string padded = "1" + std::string(70, ' ') + "x";
+    readDsn("long2dsn", "[long2dsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\nAllowSelfSignedServerCert=" + padded + "\n");
+
+    const char *value = pConn->pConnectProps->szAllowSelfSignedServerCert;
+    EXPECT_LT(strnlen(value, MAX_NUMBER_BUF_LEN), (size_t)MAX_NUMBER_BUF_LEN);
+    EXPECT_EQ(0, pq_should_allow_self_signed(value)) << "value: '" << value << "'";
+}
+
+// The connection string overrides the DSN.
+TEST_F(SslModeDsnTest, a_connection_string_AllowSelfSignedServerCert_outranks_the_DSN) {
+    readDsn("ssdsn", "[ssdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nAllowSelfSignedServerCert=1\n");
+    ASSERT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "1");
+
+    char connStr[] = "DSN=ssdsn;AllowSelfSignedServerCert=0";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "0");
+}
+
+// A blank connection-string value is off and replaces the DSN's on, so a blank value cannot
+// keep the unauthenticated mode on.
+TEST_F(SslModeDsnTest, a_blank_connection_string_AllowSelfSignedServerCert_turns_off_the_DSNs_on) {
+    // Step 1: the DSN turns the option on.
+    readDsn("ssdsn", "[ssdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                     "Database=d\nAllowSelfSignedServerCert=1\n");
+    ASSERT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "1");
+
+    // Step 2: the connection string names the key with no value.
+    char connStr[] = "DSN=ssdsn;AllowSelfSignedServerCert=";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    // Step 3: the option is off.
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "");
+    EXPECT_EQ(0, pq_should_allow_self_signed(pConn->pConnectProps->szAllowSelfSignedServerCert));
+}
+
+// A reused handle does not keep the previous setting.
+TEST_F(SslModeDsnTest, AllowSelfSignedServerCert_does_not_survive_resetConnectProps) {
+    char connStr[] = "AllowSelfSignedServerCert=1";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+    ASSERT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "1");
+
+    pConn->resetConnectProps();
+
+    EXPECT_STREQ(pConn->pConnectProps->szAllowSelfSignedServerCert, "");
+}
+
+// The setup dialog ticks the checkbox only for an on value.
+TEST(DsnSetupAllowSelfSignedOnValue, on_values_are_ticked_in_any_casing) {
+    for (const char *v : {"1", "true", "TRUE", "True", "on", "ON", "On"})
+        EXPECT_TRUE(rs_dsn_value_is_explicitly_on(v)) << v;
+}
+
+TEST(DsnSetupAllowSelfSignedOnValue, off_values_typos_and_missing_values_are_not_ticked) {
+    for (const char *v : {"0", "false", "off", "ture", "yes", "2", " 1", "1 ", "", "tru", "onn"})
+        EXPECT_FALSE(rs_dsn_value_is_explicitly_on(v)) << v;
+    EXPECT_FALSE(rs_dsn_value_is_explicitly_on(nullptr));
+}
+
+// The dialog and the driver must read every value the same way.
+TEST(DsnSetupAllowSelfSignedOnValue, the_dialog_and_the_driver_agree_on_every_value) {
+    for (const char *v : {"1", "true", "TRUE", "on", "ON", "0", "false", "off", "ture", "yes", "2",
+                          " 1", "1 ", "", "tru", "onn"})
+        EXPECT_EQ(rs_dsn_value_is_explicitly_on(v) != 0, pq_should_allow_self_signed(v) != 0) << v;
+    EXPECT_EQ(rs_dsn_value_is_explicitly_on(nullptr) != 0, pq_should_allow_self_signed(nullptr) != 0);
+}
+
+// CheckCertRevocation from a DSN (RedshiftDP-128063). The driver reads it at connect
+// time through readMoreConnectPropsFromRegistry; the setup dialog is the authoring half.
+
+TEST_F(SslModeDsnTest, a_DSN_CheckCertRevocation_is_recorded) {
+    readDsn("revdsn", "[revdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                      "Database=d\nCheckCertRevocation=1\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "1");
+    EXPECT_EQ(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(pConn->pConnectProps->szCheckCertRevocation));
+}
+
+TEST_F(SslModeDsnTest, a_DSN_with_no_CheckCertRevocation_key_stays_defaulted) {
+    readDsn("plaindsn", "[plaindsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "");
+    EXPECT_NE(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(pConn->pConnectProps->szCheckCertRevocation));
+}
+
+TEST_F(SslModeDsnTest, blank_DSN_CheckCertRevocation_stays_defaulted) {
+    readDsn("blankdsn", "[blankdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                        "Database=d\nCheckCertRevocation=\n");
+
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "");
+    EXPECT_NE(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(pConn->pConnectProps->szCheckCertRevocation));
+}
+
+// An over-long value must stay inside the buffer and must not read as on. Windows
+// returns nothing for a value longer than the buffer; the Linux reader fills the
+// buffer without terminating it, so the driver terminates it.
+TEST_F(SslModeDsnTest, a_DSN_CheckCertRevocation_that_fills_the_buffer_is_unreadable) {
+    const std::string padded = "1" + std::string(MAX_NUMBER_BUF_LEN + 10, ' ') + "x";
+    readDsn("longdsn", "[longdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                       "Database=d\nCheckCertRevocation=" + padded + "\n");
+
+    const char *value = pConn->pConnectProps->szCheckCertRevocation;
+    EXPECT_LT(strnlen(value, MAX_NUMBER_BUF_LEN), (size_t)MAX_NUMBER_BUF_LEN)
+        << "the value was not terminated inside the buffer";
+    EXPECT_NE(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(value)) << "value: '" << value << "'";
+}
+
+// SQLDriverConnect reads the DSN, then parses the whole connection string over it.
+TEST_F(SslModeDsnTest, a_connection_string_CheckCertRevocation_outranks_the_DSN) {
+    readDsn("revdsn", "[revdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                      "Database=d\nCheckCertRevocation=1\n");
+    ASSERT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "1");
+
+    char connStr[] = "DSN=revdsn;CheckCertRevocation=0";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "0");
+    EXPECT_NE(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(pConn->pConnectProps->szCheckCertRevocation));
+}
+
+// A blank connection-string value is absent, so the DSN's on stays.
+TEST_F(SslModeDsnTest, a_blank_connection_string_CheckCertRevocation_keeps_the_DSN) {
+    // Step 1: the DSN turns the option on.
+    readDsn("revdsn", "[revdsn]\nDriver=Amazon Redshift ODBC Driver\nHostName=h\n"
+                      "Database=d\nCheckCertRevocation=1\n");
+    ASSERT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "1");
+
+    // Step 2: the connection string names the key with no value.
+    char connStr[] = "DSN=revdsn;CheckCertRevocation=";
+    pConn->parseConnectString(connStr, SQL_NTS, TRUE, FALSE);
+
+    // Step 3: still on.
+    EXPECT_STREQ(pConn->pConnectProps->szCheckCertRevocation, "1");
+    EXPECT_EQ(PQ_CERT_REVOCATION_ON, pq_parse_cert_revocation(pConn->pConnectProps->szCheckCertRevocation));
+}
+
+// The setup dialog ticks the checkbox only for an on value.
+TEST(DsnSetupCheckCertRevocationOnValue, on_values_are_ticked_in_any_casing) {
+    for (const char *v : {"1", "true", "TRUE", "True", "on", "ON", "On"})
+        EXPECT_TRUE(rs_dsn_value_is_explicitly_on(v)) << v;
+}
+
+TEST(DsnSetupCheckCertRevocationOnValue, off_values_typos_and_missing_values_are_not_ticked) {
+    for (const char *v : {"0", "false", "off", "ture", "yes", "2", " 1", "1 ", "", "tru", "onn"})
+        EXPECT_FALSE(rs_dsn_value_is_explicitly_on(v)) << v;
+    EXPECT_FALSE(rs_dsn_value_is_explicitly_on(nullptr));
 }

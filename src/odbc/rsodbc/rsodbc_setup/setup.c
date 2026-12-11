@@ -98,6 +98,9 @@
 #define RS_WORKGROUP				"Workgroup"
 #define RS_MIN_TLS                "Min_TLS"
 #define RS_PREFER_PQ              "Prefer_PQ"
+#define RS_USE_SYSTEM_TRUST_STORE "UseSystemTrustStore"
+#define RS_ALLOW_SELF_SIGNED_SERVER_CERT "AllowSelfSignedServerCert"
+#define RS_CHECK_CERT_REVOCATION  "CheckCertRevocation"
 #define RS_VPC_ENDPOINT_URL        "vpc_endpoint_url"
 
  // Connection options value
@@ -243,6 +246,9 @@
 #define DFLT_IDP_PORT ""
 #define DFLT_SSL_INSECURE  "0"
 #define DFLT_PREFER_PQ     "1"
+#define DFLT_USE_SYSTEM_TRUST_STORE ""
+#define DFLT_ALLOW_SELF_SIGNED_SERVER_CERT "0"
+#define DFLT_CHECK_CERT_REVOCATION "0"
 #define DFLT_LOGIN_TO_RP  ""
 #define DFLT_IDP_TENANT ""
 #define DFLT_CLIENT_ID  ""
@@ -315,7 +321,7 @@
  * number of elements in rs_dsn_attrs[]. Increment it by one whenever an attribute
  * is added to rs_dsn_attrs[]. The compile-time check after that table enforces it.
  */
-#define DD_DSN_ATTR_COUNT 115
+#define DD_DSN_ATTR_COUNT 118
 
 #define ODBC_GLB_ATTR_COUNT (2 + 1) // LogLevel, LogPath
 
@@ -539,6 +545,9 @@ static const rs_dsn_attr_t rs_dsn_attrs[] =
 { RS_MAX_VARCHAR_SIZE , DFLT_MAX_VARCHAR_SIZE },
 { RS_MAX_LONGVARCHAR_SIZE , DFLT_MAX_LONGVARCHAR_SIZE },
 { RS_PREFER_PQ, DFLT_PREFER_PQ },
+{ RS_USE_SYSTEM_TRUST_STORE, DFLT_USE_SYSTEM_TRUST_STORE },
+{ RS_ALLOW_SELF_SIGNED_SERVER_CERT, DFLT_ALLOW_SELF_SIGNED_SERVER_CERT },
+{ RS_CHECK_CERT_REVOCATION, DFLT_CHECK_CERT_REVOCATION },
 { "", "" }
 };
 
@@ -688,6 +697,9 @@ static const rs_dsn_attr_t rs_dsn_code2name[] =
 { RS_MAX_VARCHAR_SIZE , RS_MAX_VARCHAR_SIZE },
 { RS_MAX_LONGVARCHAR_SIZE , RS_MAX_LONGVARCHAR_SIZE },
 { RS_PREFER_PQ , RS_PREFER_PQ },
+{ RS_USE_SYSTEM_TRUST_STORE , RS_USE_SYSTEM_TRUST_STORE },
+{ RS_ALLOW_SELF_SIGNED_SERVER_CERT , RS_ALLOW_SELF_SIGNED_SERVER_CERT },
+{ RS_CHECK_CERT_REVOCATION , RS_CHECK_CERT_REVOCATION },
 { "", "" }
 };
 
@@ -2029,6 +2041,13 @@ rs_dsn_bool_attr_with_default(rs_dsn_setup_ptr_t rs_dsn_setup_ctxt, const char *
 	return val ? strcmp(val, "0") : dflt_val;
 }
 
+/* Checked only for an on value; see rs_dsn_value_is_explicitly_on(). */
+static BOOL
+rs_dsn_secure_bool_attr(rs_dsn_setup_ptr_t rs_dsn_setup_ctxt, const char *attr)
+{
+	return rs_dsn_value_is_explicitly_on(rs_dsn_get_attr(rs_dsn_setup_ctxt, attr));
+}
+
 static int
 rs_dsn_int_attr(rs_dsn_setup_ptr_t rs_dsn_setup_ctxt, const char *attr)
 {
@@ -2598,6 +2617,9 @@ static LRESULT CALLBACK rs_dsn_ssl_sheet(HWND hwndDlg, UINT message, WPARAM wPar
 			lr = ComboBox_AddString(GetDlgItem(hwndDlg, IDC_COMBO_TLS), TLS_VERSION_12);
 			ComboBox_SetCurSel(GetDlgItem(hwndDlg, IDC_COMBO_TLS), rs_dsn_int_attr(rs_dsn_setup_ctxt, "TLSMethod"));
 			CheckDlgButton(hwndDlg, IDC_PREFER_PQ, rs_dsn_bool_attr(rs_dsn_setup_ctxt, RS_PREFER_PQ));
+			CheckDlgButton(hwndDlg, IDC_USE_SYSTEM_TRUST_STORE, rs_dsn_value_is_on(rs_dsn_get_attr(rs_dsn_setup_ctxt, RS_USE_SYSTEM_TRUST_STORE)));
+			CheckDlgButton(hwndDlg, IDC_ALLOW_SELF_SIGNED_SERVER_CERT, rs_dsn_secure_bool_attr(rs_dsn_setup_ctxt, RS_ALLOW_SELF_SIGNED_SERVER_CERT));
+			CheckDlgButton(hwndDlg, IDC_CHECK_CERT_REVOCATION, rs_dsn_value_is_explicitly_on(rs_dsn_get_attr(rs_dsn_setup_ctxt, RS_CHECK_CERT_REVOCATION)));
 			SetWindowLongPtr(hwndDlg, DWLP_USER, sheet->lParam);
 			rs_dsn_setup_ctxt->ssl_inited = TRUE;
 			break;
@@ -2678,6 +2700,17 @@ static LRESULT CALLBACK rs_dsn_ssl_sheet(HWND hwndDlg, UINT message, WPARAM wPar
             		if (helpfile_url[0])
            				rs_open_help_doc("security");
            			break;
+				case IDC_ALLOW_SELF_SIGNED_SERVER_CERT:
+					/* Warn when ticked; Cancel unticks. */
+					if (HIWORD(wParam) == BN_CLICKED &&
+						IsDlgButtonChecked(hwndDlg, IDC_ALLOW_SELF_SIGNED_SERVER_CERT) == BST_CHECKED &&
+						IDOK != MessageBox(hwndDlg,
+							"The server will not be authenticated, so the connection can be impersonated. "
+							"Use this only for development, test and staging servers.",
+							"Allow Self-Signed Server Certificate",
+							MB_OKCANCEL | MB_ICONWARNING))
+						CheckDlgButton(hwndDlg, IDC_ALLOW_SELF_SIGNED_SERVER_CERT, BST_UNCHECKED);
+					break;
 			}
 	}
 	return FALSE;
@@ -3913,6 +3946,10 @@ rs_dsn_read_ssl_tab(HWND hdlg, rs_dsn_setup_ptr_t rs_dsn_setup_ctxt)
 
 		rs_dsn_set_attr(rs_dsn_setup_ctxt, RS_MIN_TLS, tlsVersion);
 		rs_DSN_GET_CHECKBOX(hdlg, rs_dsn_setup_ctxt, IDC_PREFER_PQ, RS_PREFER_PQ);
+		rs_dsn_set_attr(rs_dsn_setup_ctxt, RS_USE_SYSTEM_TRUST_STORE,
+			rs_dsn_system_trust_store_save_value(IsDlgButtonChecked(hdlg, IDC_USE_SYSTEM_TRUST_STORE) == BST_CHECKED));
+		rs_DSN_GET_CHECKBOX(hdlg, rs_dsn_setup_ctxt, IDC_ALLOW_SELF_SIGNED_SERVER_CERT, RS_ALLOW_SELF_SIGNED_SERVER_CERT);
+		rs_DSN_GET_CHECKBOX(hdlg, rs_dsn_setup_ctxt, IDC_CHECK_CERT_REVOCATION, RS_CHECK_CERT_REVOCATION);
 	}
 }
 

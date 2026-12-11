@@ -937,6 +937,14 @@ SQLRETURN libpqConnect(RS_CONN_INFO *pConn)
 			ppValues[iCount++] = pConnectProps->szPreferPQ;
 		}
 
+		// Always passed (empty when unset), so a service file cannot fill it.
+		ppKeywords[iCount] = "use_system_trust_store";
+		ppValues[iCount++] = pConnectProps->szUseSystemTrustStore;
+		ppKeywords[iCount] = "allow_self_signed_cert";
+		ppValues[iCount++] = pConnectProps->szAllowSelfSignedServerCert;
+		ppKeywords[iCount] = "check_cert_revocation";
+		ppValues[iCount++] = pConnectProps->szCheckCertRevocation;
+
 		if (pConnectProps->szIdpType[0] != '\0')
 		{
 			ppKeywords[iCount] = "idp_type";

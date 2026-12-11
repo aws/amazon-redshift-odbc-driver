@@ -430,6 +430,9 @@ struct pg_conn
 	SSL_CTX	   *ssl_ctx;		/* this connection's own context; never shared */
 	bool		ssl_renegotiation_refused;	/* refuse_renegotiation() took effect */
 	X509	   *peer;			/* X509 cert of server */
+#ifdef WIN32
+	STACK_OF(X509) *system_store_chain;	/* the chain Windows trusted (use_system_trust_store), or NULL */
+#endif
 	char		peer_dn[256 + 1];		/* peer distinguished name */
 	char		peer_cn[SM_PEER + 1];	/* peer common name */
 #ifdef USE_SSL_ENGINE
@@ -501,7 +504,14 @@ struct pg_conn
 	// Min TLS
 	char	   *min_tls;			/* min TLS */
 	char	   *prefer_pq;		/* advertise PQ hybrid groups in TLS 1.3 ClientHello */
+	char	   *use_system_trust_store;	/* add the system trust store to the roots */
+	bool		system_store_enabled;	/* Windows is asked about chains AWS-LC does not trust */
+	int			system_store_verdict;	/* this handshake: 0 not asked, 1 trusted, -1 not trusted, -2 could not ask */
+	bool		system_store_distrusted;	/* Windows refused it as disallowed */
+	char	   *allow_self_signed_cert;	/* accept a self-signed server certificate */
+	char	   *check_cert_revocation;	/* check the server chain for revocation (Windows only) */
 	PQSslMismatchPolicy ssl_mismatch_policy;	/* whether a host-name mismatch only warns */
+	time_t		login_deadline;		/* when connect_timeout ends for this address; 0 if none */
 
 	// Redshift Native Auth
 	char	   *idp_type;			
