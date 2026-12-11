@@ -1937,6 +1937,27 @@ const size_t OLD_CA_FILE_BUFFER_PATH_BYTES = 260;
 // Part of the diagnostic for a path the driver could not hold, as opposed to one it could not open.
 const char *const CA_FILE_TOO_LONG_ERROR = "which is more than";
 
+// The end of the warning for a CA file that the built-in root.crt replaces.
+char const *const CA_FILE_FALLBACK_WARNING = "validating against the built-in root.crt instead";
+
+/**
+ * @brief Returns the line of a log that contains a text.
+ * @param log The log.
+ * @param text The text to look for; it must not be NULL.
+ * @return The line without its newline, or an empty string if no line has the text.
+ */
+std::string logLineContaining(std::string const &log, char const *text)
+{
+    size_t const at = log.find(text);
+    if (at == std::string::npos) {
+        return std::string();
+    }
+    size_t const newlineBefore = log.rfind('\n', at);
+    size_t const begin = (newlineBefore == std::string::npos) ? 0 : newlineBefore + 1;
+    size_t const end = log.find('\n', at);
+    return log.substr(begin, (end == std::string::npos) ? std::string::npos : end - begin);
+}
+
 /** Builds an absolute path of a given length that no file occupies. */
 std::string longCaFilePath(size_t length)
 {
@@ -2019,7 +2040,9 @@ TEST_P(SslUnresolvedCaFile, warns_and_validates_a_verify_mode_against_the_built_
         EXPECT_NE(attempt.logText.find(CA_FILE_TOO_LONG_ERROR), std::string::npos)
             << "the warning must give the length, not a shortened path. the log was:\n"
             << attempt.logText;
-        EXPECT_EQ(attempt.logText.find(path.substr(0, OLD_CA_FILE_BUFFER_PATH_BYTES)),
+        // The connect's API trace caps the connection string, so only the warning is checked.
+        EXPECT_EQ(logLineContaining(attempt.logText, CA_FILE_FALLBACK_WARNING)
+                      .find(path.substr(0, OLD_CA_FILE_BUFFER_PATH_BYTES)),
                   std::string::npos)
             << "a shortened path must not be reported as the one asked for. the log "
             << "was:\n"
@@ -2115,7 +2138,9 @@ TEST_P(SslUnresolvedCaFileWithFallback, warns_and_validates_against_the_built_in
         EXPECT_NE(attempt.logText.find(CA_FILE_TOO_LONG_ERROR), std::string::npos)
             << "the warning must give the length, not a shortened path. the log was:\n"
             << attempt.logText;
-        EXPECT_EQ(attempt.logText.find(path.substr(0, OLD_CA_FILE_BUFFER_PATH_BYTES)),
+        // The connect's API trace caps the connection string, so only the warning is checked.
+        EXPECT_EQ(logLineContaining(attempt.logText, CA_FILE_FALLBACK_WARNING)
+                      .find(path.substr(0, OLD_CA_FILE_BUFFER_PATH_BYTES)),
                   std::string::npos)
             << "a shortened path must not be reported as the one asked for. the log "
             << "was:\n"

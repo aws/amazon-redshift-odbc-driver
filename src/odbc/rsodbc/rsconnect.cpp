@@ -960,9 +960,9 @@ size_t RS_copyDriverConnectInputW(const SQLWCHAR *wszConnStrIn,
  * @param cbConnStrOut Output buffer size in bytes.
  * @return Full output length in bytes, excluding the null terminator.
  */
-static size_t RS_buildDriverConnectOutput(RS_CONNECT_PROPS_INFO *pConnectProps,
-                                          SQLCHAR *szConnStrOut,
-                                          SQLSMALLINT cbConnStrOut) {
+size_t RS_buildDriverConnectOutput(RS_CONNECT_PROPS_INFO *pConnectProps,
+                                   SQLCHAR *szConnStrOut,
+                                   SQLSMALLINT cbConnStrOut) {
     size_t actualOutputLen = 0;
     const char *pKeyword = NULL;
 
@@ -1065,6 +1065,20 @@ static size_t RS_buildDriverConnectOutput(RS_CONNECT_PROPS_INFO *pConnectProps,
                     cbConnStrOut - strlen((char *)szConnStrOut) - 1);
         }
         actualOutputLen += strlen("SSLMode=") + strlen(pEchoSslMode) + 1;
+    }
+
+    // Without this, a reconnect with this string would turn the revocation check off.
+    if (pConnectProps->szCheckCertRevocation[0]) {
+        if (szConnStrOut && cbConnStrOut > 0) {
+            strncat((char *)szConnStrOut, RS_CHECK_CERT_REVOCATION "=",
+                    cbConnStrOut - strlen((char *)szConnStrOut) - 1);
+            strncat((char *)szConnStrOut, pConnectProps->szCheckCertRevocation,
+                    cbConnStrOut - strlen((char *)szConnStrOut) - 1);
+            strncat((char *)szConnStrOut, ";",
+                    cbConnStrOut - strlen((char *)szConnStrOut) - 1);
+        }
+        actualOutputLen += strlen(RS_CHECK_CERT_REVOCATION "=") +
+                           strlen(pConnectProps->szCheckCertRevocation) + 1;
     }
 
     return actualOutputLen;
@@ -2800,18 +2814,7 @@ int RS_CONN_INFO::readAuthProfile(int append)
 				pConn->pConnectProps->pHttpsProps);
 			if (pAuthProfileConnStr && *pAuthProfileConnStr != '\0')
 			{
-				// SSL keys from a fetched auth profile do not count as caller-named. Restore
-				// even an empty snapshot, or the profile's key would survive.
-				const std::optional<std::string> callerSslMode =
-					pConn->pConnectProps->connSslMode;
-				const std::optional<int> callerEncryptionMethod =
-					pConn->pConnectProps->connEncryptionMethod;
-
-				// Parse the input string for all
-				pConn->parseConnectString(pAuthProfileConnStr, SQL_NTS, append, FALSE);
-
-				pConn->pConnectProps->connSslMode = callerSslMode;
-				pConn->pConnectProps->connEncryptionMethod = callerEncryptionMethod;
+				pConn->parseAuthProfileConnectString(pAuthProfileConnStr, append);
 			}
 
 			if (pAuthProfileConnStr)
@@ -3178,6 +3181,24 @@ int RS_CONN_INFO::parseConnectString(char *szConnStrIn, size_t cbConnStrIn, int 
 							strncpy(pConnectProps->szPreferPQ, pval, MAX_NUMBER_BUF_LEN - 1);
 							pConnectProps->szPreferPQ[MAX_NUMBER_BUF_LEN - 1] = '\0';
 						}
+        } else if (_stricmp(pname, RS_USE_SYSTEM_TRUST_STORE) == 0) {
+          // A blank value is absent, so it cannot turn on what the DSN turned off.
+          if (pval && pval[0] != '\0') {
+            strncpy(pConnectProps->szUseSystemTrustStore, pval, MAX_NUMBER_BUF_LEN - 1);
+            pConnectProps->szUseSystemTrustStore[MAX_NUMBER_BUF_LEN - 1] = '\0';
+          }
+        } else if (_stricmp(pname, RS_ALLOW_SELF_SIGNED_SERVER_CERT) == 0) {
+          // A blank value is off and replaces the DSN's value, so it cannot keep this option on.
+          if (pval) {
+            strncpy(pConnectProps->szAllowSelfSignedServerCert, pval, MAX_NUMBER_BUF_LEN - 1);
+            pConnectProps->szAllowSelfSignedServerCert[MAX_NUMBER_BUF_LEN - 1] = '\0';
+          }
+        } else if (_stricmp(pname, RS_CHECK_CERT_REVOCATION) == 0) {
+          // A blank value is absent, so it cannot turn off what the DSN turned on.
+          if (pval && pval[0] != '\0') {
+							strncpy(pConnectProps->szCheckCertRevocation, pval, MAX_NUMBER_BUF_LEN - 1);
+							pConnectProps->szCheckCertRevocation[MAX_NUMBER_BUF_LEN - 1] = '\0';
+						}
         } else if (_stricmp(pname, RS_IAM) == 0) {
                         pConnectProps->isIAMAuth = convertToBoolVal(pval);
         } else if (_stricmp(pname, RS_HTTPS_PROXY_HOST) == 0) {
@@ -3503,6 +3524,10 @@ void RS_CONN_INFO::resetConnectProps()
     pConnectProps->iSslModeSource = RS_SSL_MODE_SOURCE_BUILT_IN_DEFAULT;
     pConnectProps->iEncryptionMethod = 2; // verify-full
     pConnectProps->iValidateServerCertificate = 1;
+    pConnectProps->szUseSystemTrustStore[0] = '\0';
+    pConnectProps->szAllowSelfSignedServerCert[0] = '\0';
+    // A reused handle does not keep the previous setting.
+    pConnectProps->szCheckCertRevocation[0] = '\0';
 //    pConnectProps->szHostNameInCertificate[0] = '\0';
     pConnectProps->resetCertPathState();
     // pIamProps outlives a connection, so clear its CA copies as well.
@@ -3868,6 +3893,29 @@ int RS_CONN_INFO::isConnectionDead()
     return rc;
 }
 
+// Log text for UseSystemTrustStore: default, on, off or invalid. Never the raw value.
+static const char *systemTrustStoreStateText(const char *value)
+{
+    switch (pq_parse_system_trust_store(value))
+    {
+        case PQ_SYSTEM_TRUST_STORE_DEFAULT: return "default";
+        case PQ_SYSTEM_TRUST_STORE_ON: return "on";
+        case PQ_SYSTEM_TRUST_STORE_OFF: return "off";
+        default: return "invalid";
+    }
+}
+
+// Log text for AllowSelfSignedServerCert: on, off or invalid. Never the raw value.
+static const char *selfSignedStateText(const char *value)
+{
+    switch (pq_parse_allow_self_signed(value))
+    {
+        case PQ_SELF_SIGNED_ON: return "on";
+        case PQ_SELF_SIGNED_OFF: return "off";
+        default: return "invalid";
+    }
+}
+
 /*====================================================================================================================================================*/
 
 //---------------------------------------------------------------------------------------------------------igarish
@@ -4195,6 +4243,15 @@ void RS_CONN_INFO::readMoreConnectPropsFromRegistry(int readUser)
 	  // Prefer post-quantum hybrid TLS groups (default true)
 	  RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_PREFER_PQ, "", pConnectProps->szPreferPQ, MAX_NUMBER_BUF_LEN, ODBC_INI);
 
+	  // Linux leaves a full buffer unterminated.
+	  RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_USE_SYSTEM_TRUST_STORE, "", pConnectProps->szUseSystemTrustStore, MAX_NUMBER_BUF_LEN, ODBC_INI);
+	  pConnectProps->szUseSystemTrustStore[MAX_NUMBER_BUF_LEN - 1] = '\0';
+	  RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_ALLOW_SELF_SIGNED_SERVER_CERT, "", pConnectProps->szAllowSelfSignedServerCert, MAX_NUMBER_BUF_LEN, ODBC_INI);
+	  pConnectProps->szAllowSelfSignedServerCert[MAX_NUMBER_BUF_LEN - 1] = '\0';
+	  // Linux leaves a full buffer unterminated, so terminate it. Such a value is not on.
+	  RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_CHECK_CERT_REVOCATION, "", pConnectProps->szCheckCertRevocation, MAX_NUMBER_BUF_LEN, ODBC_INI);
+	  pConnectProps->szCheckCertRevocation[MAX_NUMBER_BUF_LEN - 1] = '\0';
+
       char pluginName[MAX_IDEN_LEN];
       RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_PLUGIN_NAME, "", pluginName, MAX_IDEN_LEN, ODBC_INI);
 
@@ -4237,6 +4294,9 @@ void RS_CONN_INFO::readMoreConnectPropsFromRegistry(int readUser)
           "Database=%s, User=%s, Password=%s, "
           "SSLMode=%s, EncryptionMethod=%s, ValidateServerCertificate=%d, "
           "TrustStore=%s, CaFile=%s, CaPath=%s, MinTLS=%s, "
+          "UseSystemTrustStore=%s, "
+          "AllowSelfSignedServerCert=%s, "
+          "CheckCertRevocation=%s, "
           "IAM=%s, NativeAuth=%s, PluginName=%s",
           pConnectProps->szDSN,
           pConnectProps->szHost[0] ? pConnectProps->szHost : "(empty)",
@@ -4253,6 +4313,9 @@ void RS_CONN_INFO::readMoreConnectPropsFromRegistry(int readUser)
           pConnectProps->szCaFile[0] ? pConnectProps->szCaFile : "(empty)",
           pConnectProps->szCaPath[0] ? pConnectProps->szCaPath : "(empty)",
           pConnectProps->szMinTLS[0] ? pConnectProps->szMinTLS : "(empty)",
+          systemTrustStoreStateText(pConnectProps->szUseSystemTrustStore),
+          selfSignedStateText(pConnectProps->szAllowSelfSignedServerCert),
+          pConnectProps->szCheckCertRevocation[0] ? pConnectProps->szCheckCertRevocation : "(empty)",
           pConnectProps->isIAMAuth ? "true" : "false",
           pConnectProps->isNativeAuth ? "true" : "false",
           pluginName[0] ? pluginName : "(empty)");

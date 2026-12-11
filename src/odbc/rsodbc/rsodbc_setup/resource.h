@@ -253,6 +253,10 @@
 #define IDC_MANAGED_VPC_STATIC          1233
 #define IDC_MANAGED_VPC                 1234
 #define IDC_PREFER_PQ                   1235
+// 1236 is IDC_IDP_PARTITION_STATIC.
+#define IDC_CHECK_CERT_REVOCATION       1237
+#define IDC_USE_SYSTEM_TRUST_STORE      1238
+#define IDC_ALLOW_SELF_SIGNED_SERVER_CERT 1239
 
 // IdpToken-specific duplicate control IDs (1240–1255)
 #define IDC_IDP_CID_STATIC              1240

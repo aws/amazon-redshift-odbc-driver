@@ -66,6 +66,10 @@
 #endif
 
 #include "pq_tls_policy.h"
+#ifdef WIN32
+#include "pq_system_trust_store_win.h"
+#endif
+#include "pq_cert_revocation.h"
 
 
 #ifndef WIN32
@@ -83,6 +87,7 @@
 
 static bool verify_peer_name_matches_certificate(PGconn *);
 static int	verify_cb(int ok, X509_STORE_CTX *ctx);
+static void setup_system_trust_store(PGconn *conn);
 static int	init_ssl_system(PGconn *conn);
 static void destroy_ssl_system(void);
 static SSL_CTX *create_connection_ssl_ctx(PGconn *conn);
@@ -924,6 +929,67 @@ retry_masked:
 /* ------------------------------------------------------------ */
 #ifdef USE_SSL
 
+
+/*
+ * Sets up the system trust store for this connection. On by default, off with
+ * use_system_trust_store=0. On Windows, when AWS-LC does not trust the server chain
+ * (root.crt and any CA file the customer names), verify_cb asks Windows, which uses
+ * the machine root stores only.
+ */
+static void
+setup_system_trust_store(PGconn *conn)
+{
+	const pq_system_trust_store_setting setting =
+		pq_parse_system_trust_store(conn->use_system_trust_store);
+
+	switch (setting)
+	{
+		case PQ_SYSTEM_TRUST_STORE_UNRECOGNISED:
+			RS_LOG_WARN("FESEC",
+				"the use_system_trust_store setting is not a recognised value; "
+				"the system trust store is not used\n");
+			return;
+		case PQ_SYSTEM_TRUST_STORE_OFF:
+			RS_LOG_DEBUG("FESEC", "use_system_trust_store=off\n");
+			return;
+		case PQ_SYSTEM_TRUST_STORE_ON:
+		case PQ_SYSTEM_TRUST_STORE_DEFAULT:
+		default:
+			break;
+	}
+
+#ifdef WIN32
+	conn->system_store_enabled = true;
+	RS_LOG_INFO("FESEC",
+		"use_system_trust_store=on; a server chain that root.crt and the CA file do not "
+		"trust is checked by Windows against the machine root stores\n");
+#else
+	if (setting == PQ_SYSTEM_TRUST_STORE_ON)
+		RS_LOG_WARN("FESEC", "use_system_trust_store is not used on this platform\n");
+	else
+		RS_LOG_DEBUG("FESEC", "use_system_trust_store is not used on this platform\n");
+#endif
+}
+
+#ifdef WIN32
+/* True when the verify result means the chain does not end in a trusted root. */
+static bool
+is_untrusted_chain_error(long verify_result)
+{
+	switch (verify_result)
+	{
+		case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+		case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+		case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+		case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+		case X509_V_ERR_CERT_UNTRUSTED:
+			return true;
+		default:
+			return false;
+	}
+}
+#endif
+
 /*
  *	Certificate verification callback
  *
@@ -935,10 +1001,259 @@ retry_masked:
  *	criteria (e.g., accepting self-signed or expired certs), but
  *	for now we accept the default checks.
  */
+#ifdef WIN32
+/* Self-signed: subject == issuer and the signature verifies with its own key. */
+static int
+cert_is_self_signed(X509 *cert)
+{
+	EVP_PKEY   *pubkey;
+	int			self_signed;
+
+	if (cert == NULL)
+		return 0;
+	if (X509_NAME_cmp(X509_get_subject_name(cert),
+					  X509_get_issuer_name(cert)) != 0)
+		return 0;
+	pubkey = X509_get_pubkey(cert);
+	if (pubkey == NULL)
+		return 0;
+	self_signed = (X509_verify(cert, pubkey) == 1);
+	EVP_PKEY_free(pubkey);
+	return self_signed;
+}
+
+/*
+ * True when the depth-0 cert failed only because it is self-signed (error 18).
+ * AWS-LC reports 18 for a self-signed leaf whether or not it is CA:TRUE. Error 19
+ * (self-signed CA in the chain) and 20/21 (unknown issuer) are not accepted.
+ */
+static int
+is_self_signed_verify_error(X509_STORE_CTX *ctx, int err)
+{
+	if (X509_STORE_CTX_get_error_depth(ctx) != 0)
+		return 0;
+
+	switch (err)
+	{
+		case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+			return cert_is_self_signed(X509_STORE_CTX_get_current_cert(ctx));
+
+		default:
+			return 0;
+	}
+}
+
+/* The PGconn stored on the SSL object by pqsecure_open_client. */
+static PGconn *
+conn_from_verify_ctx(X509_STORE_CTX *ctx)
+{
+	SSL		   *ssl = (SSL *) X509_STORE_CTX_get_ex_data(ctx,
+									SSL_get_ex_data_X509_STORE_CTX_idx());
+
+	if (ssl == NULL)
+		return NULL;
+	return (PGconn *) SSL_get_app_data(ssl);
+}
+
+/* Bound on each download Windows makes while building the chain: 15 s, or the login timeout. */
+static unsigned long
+system_store_timeout_ms(const PGconn *conn)
+{
+	unsigned long limit = 15000UL;
+
+	if (conn->connect_timeout != NULL && conn->connect_timeout[0] != '\0')
+	{
+		long		seconds = strtol(conn->connect_timeout, NULL, 10);
+
+		/* Compare in seconds: seconds * 1000 can overflow a 32-bit unsigned long. */
+		if (seconds > 0 && (unsigned long) seconds < limit / 1000UL)
+			limit = (unsigned long) seconds * 1000UL;
+	}
+	return limit;
+}
+
+/* The chain Windows built, for the revocation check. NULL if a certificate cannot be read. */
+static STACK_OF(X509) *
+system_store_chain_from(const pq_sts_result *result)
+{
+	STACK_OF(X509) *chain = sk_X509_new_null();
+	int			i;
+
+	for (i = 0; chain != NULL && i < result->chain_count; i++)
+	{
+		const unsigned char *p = result->chain[i].der;
+		X509	   *cert = d2i_X509(NULL, &p, (long) result->chain[i].len);
+
+		if (cert == NULL || !sk_X509_push(chain, cert))
+		{
+			X509_free(cert);
+			sk_X509_pop_free(chain, X509_free);
+			return NULL;
+		}
+	}
+	return chain;
+}
+
+static void
+free_system_store_chain(PGconn *conn)
+{
+	if (conn->system_store_chain != NULL)
+	{
+		sk_X509_pop_free(conn->system_store_chain, X509_free);
+		conn->system_store_chain = NULL;
+	}
+}
+
+/*
+ * Asks Windows whether it trusts the server chain, once per handshake: the server
+ * certificate and the others the server sent. Returns 1 when it does, and keeps the
+ * chain Windows built in conn->system_store_chain.
+ */
+static int
+windows_trusts_chain(PGconn *conn, X509_STORE_CTX *ctx)
+{
+	X509	   *leaf = X509_STORE_CTX_get0_cert(ctx);
+	STACK_OF(X509) *sent = X509_STORE_CTX_get0_untrusted(ctx);
+	int			sent_count = sent != NULL ? (int) sk_X509_num(sent) : 0;
+	pq_sts_cert *certs;
+	pq_sts_result result;
+	int			count = 0;
+	int			i;
+
+	if (conn->system_store_verdict != 0)
+		return conn->system_store_verdict > 0;
+	conn->system_store_verdict = -2;
+	memset(&result, 0, sizeof(result));
+
+	certs = (pq_sts_cert *) calloc((size_t) sent_count + 1, sizeof(*certs));
+	if (certs == NULL || leaf == NULL)
+	{
+		free(certs);
+		return 0;
+	}
+	for (i = -1; i < sent_count; i++)
+	{
+		unsigned char *der = NULL;
+		int			len = i2d_X509(i < 0 ? leaf : sk_X509_value(sent, i), &der);
+
+		if (len <= 0 || der == NULL)
+			goto done;
+		certs[count].der = der;
+		certs[count].len = (size_t) len;
+		count++;
+	}
+
+	if (pq_win_verify_chain(certs, count, NULL, system_store_timeout_ms(conn), &result))
+	{
+		conn->system_store_verdict = 1;
+		RS_LOG_INFO("FESEC",
+			"use_system_trust_store: Windows trusts the server certificate chain "
+			"(machine root stores)\n");
+		/* Kept only for the revocation check, which then checks the chain Windows built. */
+		if (pq_parse_cert_revocation(conn->check_cert_revocation) == PQ_CERT_REVOCATION_ON)
+		{
+			free_system_store_chain(conn);
+			conn->system_store_chain = system_store_chain_from(&result);
+			if (conn->system_store_chain == NULL)
+				RS_LOG_WARN("FESEC",
+					"use_system_trust_store: could not read the chain Windows built\n");
+		}
+	}
+	else if (result.distrusted)
+	{
+		conn->system_store_verdict = -1;
+		conn->system_store_distrusted = true;
+		RS_LOG_INFO("FESEC",
+			"use_system_trust_store: Windows does not trust the server certificate chain: "
+			"a certificate is disallowed (chain status 0x%08lX, Disallowed store position %d)\n",
+			result.chain_status, result.disallowed_position);
+	}
+	else if (result.failed_call != NULL)
+		RS_LOG_WARN("FESEC",
+			"use_system_trust_store: could not ask Windows about the server certificate "
+			"chain: %s failed (Windows error %lu)\n",
+			result.failed_call, result.win_error);
+	else
+	{
+		conn->system_store_verdict = -1;
+		RS_LOG_INFO("FESEC",
+			"use_system_trust_store: Windows does not trust the server certificate chain "
+			"(chain status 0x%08lX, policy error 0x%08lX)\n",
+			result.chain_status, result.policy_error);
+	}
+
+done:
+	pq_win_free_chain(&result);
+	for (i = 0; i < count; i++)
+		OPENSSL_free((void *) certs[i].der);
+	free(certs);
+	return conn->system_store_verdict > 0;
+}
+#endif
+
+/*
+ *	Certificate verification callback.
+ *
+ *	Keeps AWS-LC's verdict, except on Windows: with use_system_trust_store on, when the
+ *	chain does not end in a root that root.crt or the CA file holds, Windows is asked,
+ *	as in 1.x, and its answer is used. Otherwise, with allow_self_signed_cert on, a
+ *	self-signed depth-0 cert is accepted. The host name check runs later in either case.
+ */
 static int
 verify_cb(int ok, X509_STORE_CTX *ctx)
 {
+#ifdef WIN32
+	PGconn	   *conn;
+	int			err;
+
+	if (ok)
+		return ok;
+	conn = conn_from_verify_ctx(ctx);
+	if (conn == NULL)
+		return ok;
+	err = X509_STORE_CTX_get_error(ctx);
+
+	/* Windows first: a chain it trusts is authenticated. */
+	if (conn->system_store_enabled && is_untrusted_chain_error(err) &&
+		windows_trusts_chain(conn, ctx))
+	{
+		/* Clear the error so SSL_get_verify_result() agrees. */
+		X509_STORE_CTX_set_error(ctx, X509_V_OK);
+		return 1;
+	}
+
+	if (!pq_should_allow_self_signed(conn->allow_self_signed_cert))
+		return ok;
+
+	/* An explicit Windows distrust wins over the option. */
+	if (conn->system_store_distrusted)
+	{
+		RS_LOG_WARN("FESEC",
+			"allow_self_signed_cert=on: not accepting the server certificate; "
+			"it is in the Windows Disallowed store\n");
+		return ok;
+	}
+	if (!is_self_signed_verify_error(ctx, err))
+	{
+		RS_LOG_WARN("FESEC",
+			"allow_self_signed_cert=on: not accepting the server certificate (%s, depth %d); "
+			"only a self-signed certificate that fails with nothing else qualifies\n",
+			X509_verify_cert_error_string(err), X509_STORE_CTX_get_error_depth(ctx));
+		return ok;
+	}
+
+	RS_LOG_WARN("FESEC",
+		"allow_self_signed_cert=on: accepting a self-signed server certificate (%s). "
+		"The server is NOT authenticated, so this connection can be impersonated. "
+		"Use it only against development, test and staging endpoints.\n",
+		X509_verify_cert_error_string(err));
+
+	/* Clear the error so SSL_get_verify_result() agrees. */
+	X509_STORE_CTX_set_error(ctx, X509_V_OK);
+	return 1;
+#else
 	return ok;
+#endif
 }
 
 
@@ -1267,6 +1582,14 @@ initialize_SSL(PGconn *conn)
   bool    have_rootcert = false;
   int rc;
 
+	/* Set again below when the chain is verified; a retry must not reuse them. */
+	conn->system_store_enabled = false;
+	conn->system_store_verdict = 0;
+	conn->system_store_distrusted = false;
+#ifdef WIN32
+	free_system_store_chain(conn);
+#endif
+
 
 	/*
 	 * We'll need the home directory if any of the relevant parameters are
@@ -1565,16 +1888,45 @@ initialize_SSL(PGconn *conn)
 			/* if not found, silently ignore;  we do not require CRL */
 		}
 
+		setup_system_trust_store(conn);
 		SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, verify_cb);
 	}
 	else
 	{
 	  if(have_rootcert)
 	  {
+#ifdef WIN32
+	    X509_STORE *cvstore = SSL_CTX_get_cert_store(conn->ssl_ctx);
+
+	    /*
+	     * Only the bundled root: give the Windows revocation check the sslcrl CRLs, and
+	     * only CRLs, so the file cannot add a trusted root. No CRL flags are set, so the
+	     * handshake itself does not change. Other platforms have no check to give them to.
+	     */
+	    if (cvstore != NULL && conn->sslcrl && strlen(conn->sslcrl) > 0 &&
+	        pq_parse_cert_revocation(conn->check_cert_revocation) == PQ_CERT_REVOCATION_ON)
+	    {
+	      int certs_ignored = 0;
+
+	      if (pq_load_sslcrl_crls(cvstore, conn->sslcrl, &certs_ignored) < 0)
+	      {
+	        /* Optional, as above: a CRL file that cannot be read is ignored. */
+	        RS_LOG_WARN("FESEC", "Could not read sslcrl file. path=%s\n", conn->sslcrl);
+	      }
+	      if (certs_ignored > 0)
+	      {
+	        RS_LOG_WARN("FESEC", "sslcrl file has %d certificate(s); they are ignored. path=%s\n",
+	                    certs_ignored, conn->sslcrl);
+	      }
+	      ERR_clear_error();
+	    }
+#endif
+
 	    /*
 	    * If a root cert was loaded, also set our certificate verification
 	    * callback.
 	    */
+	    setup_system_trust_store(conn);
 	    SSL_set_verify(conn->ssl, SSL_VERIFY_PEER, verify_cb);
 	  }
 	  else
@@ -1602,6 +1954,24 @@ initialize_SSL(PGconn *conn)
         return -1;
       }
 	  }
+	}
+
+	/* Log the setting on every connection. */
+	switch (pq_parse_allow_self_signed(conn->allow_self_signed_cert))
+	{
+		case PQ_SELF_SIGNED_ON:
+#ifdef WIN32
+			RS_LOG_WARN("FESEC", "allow_self_signed_cert=on; a self-signed server certificate will be accepted\n");
+#else
+			RS_LOG_WARN("FESEC", "allow_self_signed_cert is not used on this platform; a self-signed server certificate is not accepted\n");
+#endif
+			break;
+		case PQ_SELF_SIGNED_UNRECOGNISED:
+			RS_LOG_WARN("FESEC", "the allow_self_signed_cert setting is not a recognised value; it is off\n");
+			break;
+		default:
+			RS_LOG_DEBUG("FESEC", "allow_self_signed_cert=off\n");
+			break;
 	}
 
 	return 0;
@@ -1656,6 +2026,15 @@ open_client_SSL(PGconn *conn)
 									  libpq_gettext("SSL error: %s\n"),
 									  err);
 					SSLerrfree(err);
+#ifdef WIN32
+					if (conn->system_store_distrusted)
+						appendPQExpBufferStr(&conn->errorMessage,
+											 libpq_gettext("A certificate in the server certificate chain is in the Windows Disallowed store.\n"));
+					else if (conn->system_store_verdict == -1 &&
+							 is_untrusted_chain_error(SSL_get_verify_result(conn->ssl)))
+						appendPQExpBufferStr(&conn->errorMessage,
+											 libpq_gettext("The server certificate is not trusted by the machine root stores, which are controlled by an administrator.\n"));
+#endif
 					close_SSL(conn);
 					return PGRES_POLLING_FAILED;
 				}
@@ -1670,8 +2049,8 @@ open_client_SSL(PGconn *conn)
 	}
 
 	/*
-	 * We already checked the server certificate in initialize_SSL() using
-	 * SSL_CTX_set_verify(), if root.crt exists.
+	 * We already checked the server certificate in initialize_SSL(), through
+	 * SSL_set_verify() on this connection's SSL object, if a root cert was loaded.
 	 */
 
 	/* pull out server distinguished and common names */
@@ -1721,6 +2100,13 @@ open_client_SSL(PGconn *conn)
 		return PGRES_POLLING_FAILED;
 	}
 
+	/* Revocation check, after the certificate is matched to the host name. */
+	if (!pq_check_peer_revocation(conn))
+	{
+		close_SSL(conn);
+		return PGRES_POLLING_FAILED;
+	}
+
 	/* SSL handshake is complete */
 	return PGRES_POLLING_OK;
 }
@@ -1751,6 +2137,9 @@ close_SSL(PGconn *conn)
 		X509_free(conn->peer);
 		conn->peer = NULL;
 	}
+#ifdef WIN32
+	free_system_store_chain(conn);
+#endif
 
 #ifdef USE_SSL_ENGINE
 	if (conn->engine)

@@ -281,6 +281,17 @@ size_t RS_copyDriverConnectInputW(const SQLWCHAR *wszConnStrIn,
                                   SQLSMALLINT cchConnStrOut, bool *pTruncated,
                                   int unicodeType);
 
+/**
+ * @brief Builds the completed connection string after the logon dialog was shown.
+ * @param pConnectProps Connection properties after the dialog.
+ * @param szConnStrOut Output buffer, or NULL for a length inquiry.
+ * @param cbConnStrOut Output buffer size in bytes.
+ * @return Full output length in bytes, excluding the null terminator.
+ */
+size_t RS_buildDriverConnectOutput(RS_CONNECT_PROPS_INFO *pConnectProps,
+                                   SQLCHAR *szConnStrOut,
+                                   SQLSMALLINT cbConnStrOut);
+
 class RS_DESC_INFO;
 class RS_DESC_HEADER;
 
@@ -453,6 +464,7 @@ public:
    void readMoreConnectPropsFromRegistry(int readUser);
    void readIamConnectPropsFromRegistry();
    int parseConnectString(char *szConnStrIn, size_t cbConnStrIn, int append,int onlyDSN);
+   void parseAuthProfileConnectString(char *szProfileConnStr, int append);
    int readAuthProfile(int append);
 
 
@@ -1291,6 +1303,15 @@ struct SHOWPROCEDURESFUNCTIONSResult {
 // set to "0" or "false" to disable PQ advertising per-connection)
 #define RS_PREFER_PQ "Prefer_PQ"
 
+// Trust the system root store too, on top of root.crt and any CA file. On by default; "0" or
+// "false" turns it off. Only Windows has a system store reader.
+#define RS_USE_SYSTEM_TRUST_STORE "UseSystemTrustStore"
+// Accept a self-signed server certificate. Off by default. Windows only.
+// The server is not authenticated: use only for dev, test and staging.
+#define RS_ALLOW_SELF_SIGNED_SERVER_CERT "AllowSelfSignedServerCert"
+// Check the server certificate chain for revocation by CRL. Off by default.
+#define RS_CHECK_CERT_REVOCATION "CheckCertRevocation"
+
 
 // IAM connection options
 #define RS_IAM                    "IAM"
@@ -1504,6 +1525,9 @@ public:
 
 	  szMinTLS[0] = '\0';
 	  szPreferPQ[0] = '\0';
+	  szUseSystemTrustStore[0] = '\0';
+	  szAllowSelfSignedServerCert[0] = '\0';
+	  szCheckCertRevocation[0] = '\0';
 
       pConnectStr = NULL;
       cbConnectStr = 0;
@@ -1738,6 +1762,13 @@ public:
 	// TLS 1.3 only; no effect on TLS 1.2 connections.
 	char szPreferPQ[MAX_NUMBER_BUF_LEN] = {0};
 
+	// See RS_USE_SYSTEM_TRUST_STORE.
+	char szUseSystemTrustStore[MAX_NUMBER_BUF_LEN] = {0};
+	// See RS_ALLOW_SELF_SIGNED_SERVER_CERT.
+	char szAllowSelfSignedServerCert[MAX_NUMBER_BUF_LEN] = {0};
+	// See RS_CHECK_CERT_REVOCATION.
+	char szCheckCertRevocation[MAX_NUMBER_BUF_LEN] = {0};
+
 	// Redshift native auth
 	char szIdpType[MAX_IDEN_LEN] = {0};
 	char szProviderName[MAX_IDEN_LEN] = {0};
@@ -1765,6 +1796,74 @@ public:
 	int iLoggedVarcharPromotion = 0;
 	int iLoggedVarcharSkip = 0;
 };
+
+/*
+ * Parses the connection string of a fetched auth profile. The profile may set other keys,
+ * but the TLS keys, UseSystemTrustStore, CheckCertRevocation, AllowSelfSignedServerCert and ssl_insecure keep the caller's values,
+ * also when the caller left them unset.
+ */
+inline void RS_CONN_INFO::parseAuthProfileConnectString(char *szProfileConnStr, int append)
+{
+    // A profile must not change how the server certificate is checked, so the caller's TLS keys are put back.
+    struct SavedTlsKeys {
+        std::optional<std::string> sslMode;
+        std::optional<int> encryptionMethod;
+        int validateServerCertificate;
+        char useSystemTrustStore[MAX_NUMBER_BUF_LEN];
+        char checkCertRevocation[MAX_NUMBER_BUF_LEN];
+        char allowSelfSigned[MAX_NUMBER_BUF_LEN];
+        char minTls[MAX_NUMBER_BUF_LEN];
+        char preferPq[MAX_NUMBER_BUF_LEN];
+        char trustStore[MAX_CERT_PATH_LEN];
+        char caFile[MAX_CERT_PATH_LEN];
+        char caPath[MAX_CERT_PATH_LEN];
+        CertPathStatus certPathStatus[kCertPathOptionCount];
+        char iamCaFile[MAX_CERT_PATH_LEN];
+        char iamCaPath[MAX_CERT_PATH_LEN];
+        bool iamSslInsecure;
+    };
+    RS_CONNECT_PROPS_INFO *p = pConnectProps;
+    SavedTlsKeys saved;
+
+    saved.sslMode = p->connSslMode;
+    saved.encryptionMethod = p->connEncryptionMethod;
+    saved.validateServerCertificate = p->iValidateServerCertificate;
+    memcpy(saved.useSystemTrustStore, p->szUseSystemTrustStore, sizeof(saved.useSystemTrustStore));
+    memcpy(saved.checkCertRevocation, p->szCheckCertRevocation, sizeof(saved.checkCertRevocation));
+    memcpy(saved.allowSelfSigned, p->szAllowSelfSignedServerCert, sizeof(saved.allowSelfSigned));
+    memcpy(saved.minTls, p->szMinTLS, sizeof(saved.minTls));
+    memcpy(saved.preferPq, p->szPreferPQ, sizeof(saved.preferPq));
+    memcpy(saved.trustStore, p->szTrustStore, sizeof(saved.trustStore));
+    memcpy(saved.caFile, p->szCaFile, sizeof(saved.caFile));
+    memcpy(saved.caPath, p->szCaPath, sizeof(saved.caPath));
+    for (size_t i = 0; i < kCertPathOptionCount; i++)
+        saved.certPathStatus[i] = p->certPathStatus[i];
+    // With no IAM settings yet, the parser would copy the CA paths into new ones, so keep the caller's there.
+    memcpy(saved.iamCaFile, p->pIamProps ? p->pIamProps->szCaFile : p->szCaFile, sizeof(saved.iamCaFile));
+    memcpy(saved.iamCaPath, p->pIamProps ? p->pIamProps->szCaPath : p->szCaPath, sizeof(saved.iamCaPath));
+    saved.iamSslInsecure = p->pIamProps ? p->pIamProps->isSslInsecure : false;
+
+    parseConnectString(szProfileConnStr, SQL_NTS, append, FALSE);
+
+    p->connSslMode = saved.sslMode;
+    p->connEncryptionMethod = saved.encryptionMethod;
+    p->iValidateServerCertificate = saved.validateServerCertificate;
+    memcpy(p->szUseSystemTrustStore, saved.useSystemTrustStore, sizeof(saved.useSystemTrustStore));
+    memcpy(p->szCheckCertRevocation, saved.checkCertRevocation, sizeof(saved.checkCertRevocation));
+    memcpy(p->szAllowSelfSignedServerCert, saved.allowSelfSigned, sizeof(saved.allowSelfSigned));
+    memcpy(p->szMinTLS, saved.minTls, sizeof(saved.minTls));
+    memcpy(p->szPreferPQ, saved.preferPq, sizeof(saved.preferPq));
+    memcpy(p->szTrustStore, saved.trustStore, sizeof(saved.trustStore));
+    memcpy(p->szCaFile, saved.caFile, sizeof(saved.caFile));
+    memcpy(p->szCaPath, saved.caPath, sizeof(saved.caPath));
+    for (size_t i = 0; i < kCertPathOptionCount; i++)
+        p->certPathStatus[i] = saved.certPathStatus[i];
+    if (p->pIamProps) {
+        memcpy(p->pIamProps->szCaFile, saved.iamCaFile, sizeof(saved.iamCaFile));
+        memcpy(p->pIamProps->szCaPath, saved.iamCaPath, sizeof(saved.iamCaPath));
+        p->pIamProps->isSslInsecure = saved.iamSslInsecure;
+    }
+}
 
 
 

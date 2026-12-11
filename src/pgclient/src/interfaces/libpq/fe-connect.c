@@ -75,6 +75,7 @@ static int ldapServiceLookup(const char *purl, PQconninfoOption *options,
 
 #include "libpq/ip.h"
 #include "mb/pg_wchar.h"
+#include "pq_cert_revocation.h"
 
 #ifndef FD_CLOEXEC
 #define FD_CLOEXEC 1
@@ -316,6 +317,13 @@ static const PQconninfoOption PQconninfoOptions[] = {
 
 	{ "prefer_pq", NULL, NULL, NULL,
 		"Prefer post-quantum groups", "", 5 },	/* default is on; set "0" or "false" to disable PQ advertising */
+
+	{ "use_system_trust_store", NULL, NULL, NULL,
+		"Use-system-trust-store", "", 5 },
+	{ "allow_self_signed_cert", NULL, NULL, NULL,
+		"Allow-self-signed-cert", "", 5 },
+	{ "check_cert_revocation", NULL, NULL, NULL,
+		"Check-cert-revocation", "", 5 },	/* default is off; enforced on Windows only (pq_cert_revocation.c) */
 
 	{"idp_type", NULL, NULL, NULL,
 	  "Redshift Native Auth IDP Type", "", 64},
@@ -962,6 +970,12 @@ fillPGconn(PGconn *conn, PQconninfoOption *connOptions)
 	conn->min_tls = tmp ? strdup(tmp) : NULL;
 	tmp = conninfo_getval(connOptions, "prefer_pq");
 	conn->prefer_pq = tmp ? strdup(tmp) : NULL;
+	tmp = conninfo_getval(connOptions, "use_system_trust_store");
+	conn->use_system_trust_store = tmp ? strdup(tmp) : NULL;
+	tmp = conninfo_getval(connOptions, "allow_self_signed_cert");
+	conn->allow_self_signed_cert = tmp ? strdup(tmp) : NULL;
+	tmp = conninfo_getval(connOptions, "check_cert_revocation");
+	conn->check_cert_revocation = tmp ? strdup(tmp) : NULL;
 	tmp = conninfo_getval(connOptions, "compression");
 	conn->compression = tmp ? strdup(tmp) : NULL;
 
@@ -1719,6 +1733,7 @@ connectDBStart(PGconn *conn)
 
 	if (!conn)
 		return 0;
+	conn->login_deadline = 0;
 
 	if (!conn->options_valid)
 		goto connect_errReturn;
@@ -1899,6 +1914,7 @@ connectDBComplete(PGconn *conn)
 	{
 		return 0;
 	}
+	conn->login_deadline = 0;
 
 	/*
 	 * Parse connect_timeout once. The actual deadline (finish_time) is
@@ -1946,6 +1962,7 @@ connectDBComplete(PGconn *conn)
 			conn->addr_cur != last_addr_cur)
 		{
 			finish_time = time(NULL) + timeout;
+			conn->login_deadline = finish_time;
 			last_addr_cur = conn->addr_cur;
 			RS_LOG_TRACE("FECNN",
 				"per-address connect_timeout=%ds started (family=%d)",
@@ -3177,6 +3194,11 @@ keep_going:
 					return PGRES_POLLING_WRITING;
 				}
 
+#ifdef USE_SSL
+				if (conn->ssl == NULL)
+					pq_log_revocation_without_tls(conn);
+#endif
+
 				/* Otherwise, we are open for business! */
 				conn->status = CONNECTION_OK;
 				return PGRES_POLLING_OK;
@@ -3506,6 +3528,12 @@ freePGconn(PGconn *conn)
 		free(conn->min_tls);
 	if (conn->prefer_pq)
 		free(conn->prefer_pq);
+	if (conn->use_system_trust_store)
+		free(conn->use_system_trust_store);
+	if (conn->allow_self_signed_cert)
+		free(conn->allow_self_signed_cert);
+	if (conn->check_cert_revocation)
+		free(conn->check_cert_revocation);
 
 	// Redshift Native Auth
 	if (conn->idp_type)
