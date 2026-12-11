@@ -291,6 +291,11 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
         else
             return rc;
     }
+    else
+    {
+        // A new execution (not a poll of a running one) starts unrefused.
+        pStmt->iPortalRefusedBusy = 0;
+    }
 
 	pConn = pStmt->phdbc;
 
@@ -342,6 +347,14 @@ SQLRETURN  SQL_API RsExecute::RS_SQLExecDirect(SQLHSTMT phstmt,
         addError(&pStmt->pErrorList,"HY000", "Invalid streaming cursor state", 0, NULL);
         goto error; 
 	}
+
+    // Another statement's UseDeclareFetch cursor with rows left refuses this
+    // execution now, before the clean-up below sends anything to the server.
+    if(libpqRefuseIfConnectionBusy(pStmt, FALSE) == SQL_ERROR)
+    {
+        rc = SQL_ERROR;
+        goto error;
+    }
 
     // Release/reset previously executed stmt info
     makeItReadyForNewQueryExecution(pStmt, executePrepared, FALSE, !iSQLExecDirectW);
@@ -433,8 +446,10 @@ error:
 
     // An EnforceSingleStatement rejection sent nothing to the server, and the
     // open transaction holds the work of the statement that has the
-    // connection, so it is not rolled back.
-    if(pStmt && !iRejected)
+    // connection, so it is not rolled back. Nor is a refusal next to another
+    // statement's UseDeclareFetch cursor with rows left, which sent nothing
+    // either (prepareOtherPortalsForExecution).
+    if(pStmt && !iRejected && !pStmt->iPortalRefusedBusy)
     {
         // Look for Rollback on error
         RS_CONN_INFO *pConn = pStmt->phdbc;
@@ -682,6 +697,19 @@ SQLRETURN  SQL_API SQLCancel(SQLHSTMT phstmt)
 
     // Clear error list
     pStmt->pErrorList = clearErrorList(pStmt->pErrorList);
+
+    // A UseDeclareFetch cursor with rows left on the server is still being
+    // processed: its batches are read during SQLFetch. Cancel it (see
+    // libpqCancelPortal). An ODBC 2.x application with no batch being read
+    // keeps the close-the-cursor behavior below: the ODBC 2.x specification
+    // says SQLCancel on a statement with no processing in progress acts like
+    // SQLFreeStmt(SQL_CLOSE).
+    if (pStmt->iPortalActive && pStmt->iPortalSuspended
+        && (pStmt->iPortalFetchInFlight || !isODBC2Behavior(pStmt)))
+    {
+        rc = libpqCancelPortal(pStmt);
+        goto error;
+    }
 
     // Determine if statement is actively executing
     // pExecThread->rc == SQL_STILL_EXECUTING: async thread has not yet completed

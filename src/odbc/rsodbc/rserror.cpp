@@ -578,10 +578,18 @@ SQLRETURN  SQL_API RsError::RS_SQLGetDiagField(SQLSMALLINT HandleType,
                     {
                         RS_RESULT_INFO *pResult = pStmt->pResultHead;
 
-                        if(pResult && (pResult->iNumberOfCols > 0))
+                        if(pResult && (pResult->iNumberOfCols > 0) && libpqIsPortalResult(pStmt))
+                        {
+                            *(SQLLEN *)pDiagInfo = -1; // Read in batches: the total is unknown, as for SQLRowCount
+                        }
+                        else if(pResult && (pResult->iNumberOfCols > 0))
+                        {
                             *(SQLLEN *)pDiagInfo = pResult->iNumberOfRowsInMem;
+                        }
                         else
+                        {
                             *(SQLLEN *)pDiagInfo = 0;
+                        }
                     }
                 }
                 else

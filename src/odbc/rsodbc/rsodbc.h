@@ -34,6 +34,7 @@
 #include <optional>
 #include <vector>
 #include <cstdint>
+#include <atomic>
 
 #include "libpq-fe.h"
 /* Driver-private SSL mismatch policy, not a public libpq option. */
@@ -226,6 +227,35 @@ class RS_CONN_INFO;
 class RS_STMT_INFO;
 class RS_RESULT_INFO;
 
+/**
+ * @brief An int shared between threads without a lock, with sequentially
+ *        consistent loads and stores.
+ *
+ * Reads and writes like a plain int. Unlike std::atomic<int> it can be copied,
+ * so classes that hold it (RS_STMT_INFO) stay copyable. A copy takes the
+ * current value.
+ */
+class RsAtomicInt
+{
+public:
+    RsAtomicInt(int value = 0) : m_value(value) {}
+    RsAtomicInt(const RsAtomicInt &other) : m_value(other.m_value.load()) {}
+    RsAtomicInt &operator=(const RsAtomicInt &other)
+    {
+        m_value.store(other.m_value.load());
+        return *this;
+    }
+    RsAtomicInt &operator=(int value)
+    {
+        m_value.store(value);
+        return *this;
+    }
+    operator int() const { return m_value.load(); }
+
+private:
+    std::atomic<int> m_value;
+};
+
 class RS_PREPARE_INFO;
 class RS_ERROR_INFO;
 
@@ -396,6 +426,7 @@ public:
       hApiMutex = NULL;
       pSingleStatementOwner = nullptr;
       iFreeingForDisconnect = FALSE;
+      hStmtListMutex = NULL;
       iLastQueryTimeoutSetInServer = 0;
       pNext = NULL;
 
@@ -432,6 +463,19 @@ public:
 
     // Semaphore to protect multiple statements execution at same time
     SEM_HANDLE hSemMultiStmt;
+    /// Guards the statement list (phstmtHead). Taken by addStatement and
+    /// removeStatement and by the UseDeclareFetch walks, always after
+    /// hSemMultiStmt. Four walks (endApplicationTransactionPortals,
+    /// closeSuspendedApplicationPortals, libpqFreeDriverPortalTransaction and
+    /// prepareOtherPortalsForExecution) keep it while they close cursors on
+    /// the server: one Close per cursor, plus a COMMIT (or ROLLBACK) for a
+    /// cursor in a driver-started transaction. A thread that allocates or
+    /// frees a statement on the same connection waits for those round trips.
+    /// This is intended: a walk that released the mutex would keep pointers
+    /// into the list that removeStatement could free. The walks run only while
+    /// UseDeclareFetch cursors are open, and the connection sends one message
+    /// sequence at a time anyway (hSemMultiStmt).
+    MUTEX_HANDLE hStmtListMutex;
 
     // Thread safe API mutex
     MUTEX_HANDLE hApiMutex; 
@@ -560,6 +604,7 @@ class RS_STMT_INFO
 	  iNumOfInOutOnlyParams = 0;
 
       szCursorName[0] = '\0';
+      szServerStmtName[0] = '\0';
       pPrepareHead = NULL;
 
       pAPDRecDataAtExec = NULL;
@@ -575,6 +620,12 @@ class RS_STMT_INFO
       iPortalActive = 0;
       iPortalSuspended = 0;
       iPortalNeedsCommit = 0;
+      iPortalOwnsStmt = 0;
+      iPortalFetchInFlight = 0;
+      iPortalCancelRequested = 0;
+      iPortalEndedByTransaction = 0;
+      iPortalRefusedBusy = 0;
+      iPreparedSingleQuery = 0;
       iMultiInsert = 0;
       iLastBatchMultiInsert = 0;
       pszLastBatchMultiInsertCmd = NULL;
@@ -617,6 +668,7 @@ class RS_STMT_INFO
 
     // Implicit or explicit cursor name.
     char    szCursorName[MAX_IDEN_LEN];
+    char    szServerStmtName[MAX_IDEN_LEN]; ///< Name of the server statement made by the last prepare. Kept apart from szCursorName, which SQLSetCursorName can change after SQLPrepare
 
     // Prepare statement info from libpq
     RS_PREPARE_INFO *pPrepareHead;
@@ -640,9 +692,17 @@ class RS_STMT_INFO
     struct _CscStatementContext *pCscStatementContext;
 
     // Extended Query Protocol portal state for batched DECLARE/FETCH
-    int iPortalActive;              // 1 = portal is open on this stmt
-    int iPortalSuspended;           // 1 = last Execute returned PortalSuspended (more rows)
-    int iPortalNeedsCommit;         // 1 = we issued BEGIN for portal, need COMMIT on close
+    RsAtomicInt iPortalActive;      ///< 1 = portal is open on this stmt (read by SQLCancel on another thread)
+    RsAtomicInt iPortalSuspended;   ///< 1 = last Execute returned PortalSuspended, more rows (read by SQLCancel on another thread)
+    RsAtomicInt iPortalNeedsCommit; ///< 1 = we issued BEGIN for portal (read by SQLCancel on another thread), need COMMIT on close. While such a
+                                    ///< portal has rows left, other statements on the connection are refused
+    int iPortalOwnsStmt;            ///< 1 = portal path created its own server statement, close it with the portal;
+                                    ///< 0 = portal binds the application's SQLPrepare statement, keep it
+    RsAtomicInt iPortalFetchInFlight;       ///< 1 while SQLFetch reads the next batch (read by SQLCancel on another thread)
+    RsAtomicInt iPortalCancelRequested;     ///< 1 = SQLCancel asked to stop the cursor; the next batch read fails
+    RsAtomicInt iPortalRefusedBusy;  ///< 1 = this statement's last execution was refused because another statement's UseDeclareFetch cursor still has rows on the server; nothing was sent, so no rollback-on-error applies
+    RsAtomicInt iPortalEndedByTransaction;  ///< 1 = the application's COMMIT or ROLLBACK ended this cursor while it still had rows on the server; the next fetch past the rows in memory fails with 24000
+    int iPreparedSingleQuery;               ///< 1 = the text given to SQLPrepare is one SELECT or WITH query; decided at prepare time because the application may reuse that buffer before SQLExecute
 
     // > 0 means INSERT converted to multi INSERT. It shows mutlipier factor.
     int iMultiInsert;
@@ -1993,6 +2053,7 @@ public:
       iRowOffset = 0;
 
       iRefCursorInResult = 0;
+      iFromPortal = 0;
       pIRDRecs = NULL;
 
       iPrevhCol = 0;
@@ -2009,6 +2070,7 @@ public:
     int     iRowOffset;    // Offset of row 0 in the actual resultset
     int     iRefCursorInResult; // 1 means result contains auto refcursor, 0 means no auto refcursor.
     int     iFetchedToEnd; // 1 once a forward fetch reached the end of this result, or the driver read its only row itself (OUT parameters).
+    int     iFromPortal;   ///< 1 = rows are read in batches through a UseDeclareFetch portal, so the total is unknown
 
     // Record list as array
     struct _RS_DESC_REC *pIRDRecs; // IRD Records
@@ -2195,7 +2257,26 @@ ConnStatusType libpqConnectionStatus(RS_CONN_INFO *pConn);
 
 // Extended Query Protocol portal management for batched fetch
 int isQueryEligibleForPortalFetch(const char *pszCmd);
-SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockRequired);
+int makePortalStatementName(char *buf, size_t bufSize,
+                            const char *pszPreparedName, const void *pStmt);
+SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd,
+                                 int nParams, const Oid *paramTypes,
+                                 const char *const *paramValues,
+                                 const int *paramFormats, int iLockRequired);
+const char *portalFetchIneligibleReason(int iUseDeclareFetch, int iFunctionCall,
+                                        int iCatalogQuery, int iMultiInsert,
+                                        int iArrayBinding, int iCursorType,
+                                        int iSingleQuery);
+void libpqForgetPortal(RS_STMT_INFO *pStmt);
+int portalBlocksOtherExecution(int iPortalActive, int iPortalSuspended);
+int libpqHasDriverPortalTransaction(RS_CONN_INFO *pConn);
+void libpqAdoptPortalTransactions(RS_CONN_INFO *pConn);
+SQLRETURN libpqEndApplicationTransaction(RS_CONN_INFO *pConn, char *cmd);
+SQLRETURN libpqCancelPortal(RS_STMT_INFO *pStmt);
+SQLRETURN libpqRefuseIfConnectionBusy(RS_STMT_INFO *pStmt, int iPrepare);
+SQLRETURN libpqFreeDriverPortalTransaction(RS_CONN_INFO *pConn);
+void libpqResetPortalsOnDisconnect(RS_CONN_INFO *pConn);
+int libpqIsPortalResult(RS_STMT_INFO *pStmt);
 long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt);
 void libpqPortalClose(RS_STMT_INFO *pStmt, int iLockRequired);
 

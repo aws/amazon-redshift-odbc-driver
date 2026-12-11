@@ -805,6 +805,13 @@ SQLRETURN  SQL_API RsDrvInfo::RS_SQLGetInfo(SQLHDBC phdbc,
         case SQL_FORWARD_ONLY_CURSOR_ATTRIBUTES2:
         {
             iVal = SQL_CA2_READ_ONLY_CONCURRENCY | SQL_CA2_MAX_ROWS_SELECT | SQL_CA2_CRC_EXACT;
+            // With UseDeclareFetch a forward-only SELECT is read in batches,
+            // so the cursor row count is not known (SQLRowCount and
+            // SQL_DIAG_CURSOR_ROW_COUNT return -1): no exact count is promised.
+            if (pConn && pConn->pConnectProps && pConn->pConnectProps->iUseDeclareFetch)
+            {
+                iVal &= ~SQL_CA2_CRC_EXACT;
+            }
             rc = integerInfoResponse(iVal, piVal, pcbLen, piRetType);
             break;
         }

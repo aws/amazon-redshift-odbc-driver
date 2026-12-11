@@ -452,8 +452,13 @@ void addStatement(RS_CONN_INFO *pConn, RS_STMT_INFO *pStmt)
     registerLiveHandle(pStmt, SQL_HANDLE_STMT);
 
     // Put HSTMT in front in HDBC list
+    // The list mutex keeps a UseDeclareFetch walk on another thread from
+    // reading the list while it changes. It can wait for the server round
+    // trips of such a walk (see hStmtListMutex).
+    rsLockMutex(pConn->hStmtListMutex);
     pStmt->pNext = pConn->phstmtHead;
     pConn->phstmtHead = pStmt;
+    rsUnlockMutex(pConn->hStmtListMutex);
 }
 
 /*====================================================================================================================================================*/
@@ -470,7 +475,11 @@ void removeStatement(RS_STMT_INFO *pStmt)
     unregisterLiveHandle(pStmt);
 
     // Remove from HDBC list
+    // The list mutex keeps a UseDeclareFetch walk on another thread from
+    // reaching this statement after it is unlinked and deleted. It can wait
+    // for the server round trips of such a walk (see hStmtListMutex).
     pConn = pStmt->phdbc;
+    rsLockMutex(pConn->hStmtListMutex);
     curr  = pConn->phstmtHead;
     prev  = NULL;
 
@@ -491,6 +500,7 @@ void removeStatement(RS_STMT_INFO *pStmt)
         prev = curr;
         curr = curr->pNext;
     }
+    rsUnlockMutex(pConn->hStmtListMutex);
 }
 
 
@@ -13394,6 +13404,10 @@ void makeItReadyForNewQueryExecution(RS_STMT_INFO *pStmt, int executePrepared, i
 	{
 		libpqPortalClose(pStmt, TRUE);
 	}
+
+	// Drop a cancel left by libpqCancelPortal on a cursor it already closed
+	pStmt->iPortalCancelRequested = 0;
+	pStmt->iPortalEndedByTransaction = 0;
 
 	// Skip all results of streaming cursor
 	libpqCheckAndSkipAllResultsOfStreamingCursor(pStmt, TRUE);

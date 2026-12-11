@@ -491,7 +491,7 @@ SQLRETURN  SQL_API SQLFetch(SQLHSTMT phstmt)
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetch(FUNC_CALL, 0, phstmt);
 
-    int const iHadPortal = VALID_HSTMT(phstmt) ? ((RS_STMT_INFO *)phstmt)->iPortalActive : FALSE;
+    int const iHadPortal = VALID_HSTMT(phstmt) ? static_cast<int>(((RS_STMT_INFO *)phstmt)->iPortalActive) : FALSE;
     rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, SQL_FETCH_NEXT, 0);
     if(VALID_HSTMT(phstmt))
     {
@@ -534,6 +534,13 @@ SQLRETURN SQL_API SQLMoreResults(SQLHSTMT    phstmt)
     {
         int currentExecuteNumber = pgGetExecuteNumberCsc(pResult->pgResult);
 		int iStreamingCursor = FALSE;
+
+        // A UseDeclareFetch cursor has one result: moving past it ends the
+        // cursor, so close it and its transaction.
+        if(pStmt->iPortalActive)
+        {
+            libpqPortalClose(pStmt, TRUE);
+        }
 
         // Wait for next result, if any. 
         pgWaitForCscNextResult(pStmt->pCscStatementContext,pResult->pgResult, currentExecuteNumber);
@@ -988,8 +995,10 @@ SQLRETURN  SQL_API SQLRowCount(SQLHSTMT phstmt, SQLLEN* pRowCount)
 	else
 	if (pResult && (pResult->iNumberOfCols > 0))
 	{
-		if (pStmt->iPortalActive) {
-			*pRowCount = -1; // Portal fetch: total row count unknown until all batches consumed
+		if (libpqIsPortalResult(pStmt)) {
+			// Read in batches through a portal: only one batch is ever in
+			// memory, so the total is unknown, also after the portal closes.
+			*pRowCount = -1;
 		} else
 		if (pStmt->pCscStatementContext
 			&& isStreamingCursorMode(pStmt)
@@ -1599,7 +1608,7 @@ SQLRETURN  SQL_API SQLFetchScroll(SQLHSTMT phstmt,
     if(IS_TRACE_LEVEL_API_CALL())
         TraceSQLFetchScroll(FUNC_CALL, 0, phstmt, hFetchOrientation, iFetchOffset);
 
-    int const iHadPortal = VALID_HSTMT(phstmt) ? ((RS_STMT_INFO *)phstmt)->iPortalActive : FALSE;
+    int const iHadPortal = VALID_HSTMT(phstmt) ? static_cast<int>(((RS_STMT_INFO *)phstmt)->iPortalActive) : FALSE;
     rc = RS_STMT_INFO::RS_SQLFetchScroll(phstmt, hFetchOrientation, iFetchOffset);
     if(VALID_HSTMT(phstmt))
     {
@@ -1716,6 +1725,14 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
                         iMaxRowsReached = ((pStmt->pStmtAttr->iMaxRows > 0) 
                                                 && ((pResult->iCurRow + pResult->iRowOffset + 1) >= pStmt->pStmtAttr->iMaxRows));
 
+                        // SQL_ATTR_MAX_ROWS ends a UseDeclareFetch cursor: the
+                        // rows left on the server are never read, so close it
+                        // and its transaction at this point.
+                        if(iMaxRowsReached && pStmt->iPortalActive)
+                        {
+                            libpqPortalClose(pStmt, TRUE);
+                        }
+
                         if(!iMaxRowsReached)
                         {
                             // Check for client side cursor
@@ -1758,6 +1775,31 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
 									rc = SQL_ERROR;
 									goto error;
 								}
+							}
+							else
+							if(pStmt->iPortalCancelRequested)
+							{
+								// SQLCancel closed the cursor between batches
+								// (libpqCancelPortal). The rows already read were
+								// returned; report the cancel instead of a
+								// normal end of the result set.
+								pStmt->iPortalCancelRequested = 0;
+								addError(&pStmt->pErrorList, "HY008", "Operation canceled", 0, NULL);
+								rc = SQL_ERROR;
+								goto error;
+							}
+							else
+							if(pStmt->iPortalEndedByTransaction)
+							{
+								// The application's COMMIT or ROLLBACK ended this
+								// cursor while it still had rows on the server
+								// (endApplicationTransactionPortals). The rows already
+								// read were returned; the rest no longer exist.
+								pStmt->iPortalEndedByTransaction = 0;
+								addError(&pStmt->pErrorList, "24000",
+										 "Invalid cursor state: the transaction that held this UseDeclareFetch cursor ended", 0, NULL);
+								rc = SQL_ERROR;
+								goto error;
 							}
 							else
 							if(pStmt->pCscStatementContext 
@@ -1846,6 +1888,14 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFetchScroll(SQLHSTMT phstmt,
                     {
                         iMaxRowsReached = ((pStmt->pStmtAttr->iMaxRows > 0) 
                                                 && ((pResult->iCurRow + pResult->iRowOffset + 1) >= pStmt->pStmtAttr->iMaxRows));
+
+                        // SQL_ATTR_MAX_ROWS ends a UseDeclareFetch cursor: the
+                        // rows left on the server are never read, so close it
+                        // and its transaction at this point.
+                        if(iMaxRowsReached && pStmt->iPortalActive)
+                        {
+                            libpqPortalClose(pStmt, TRUE);
+                        }
 
                         if(!iMaxRowsReached)
                         {

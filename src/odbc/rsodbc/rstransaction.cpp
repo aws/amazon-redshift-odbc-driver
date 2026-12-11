@@ -72,11 +72,13 @@ SQLRETURN  SQL_API RsTransaction::RS_SQLTransact(SQLHENV phenv,
         // Clear error list
         pConn->pErrorList = clearErrorList(pConn->pErrorList);
 
-        if(!libpqIsTransactionIdle(pConn))
+        // A transaction the driver opened for a UseDeclareFetch cursor under
+        // autocommit is not the application's; ending it would destroy the
+        // cursor. With no application transaction, SQLEndTran has no effect.
+        rc = libpqEndApplicationTransaction(pConn, cmd);
+        if(rc == SQL_ERROR)
         {
-            rc = libpqExecuteTransactionCommand(pConn, cmd, TRUE);
-            if(rc == SQL_ERROR)
-                goto error;
+            goto error;
         }
     }
     else
@@ -98,12 +100,10 @@ SQLRETURN  SQL_API RsTransaction::RS_SQLTransact(SQLHENV phenv,
             // Clear error list
             curr->pErrorList = clearErrorList(curr->pErrorList);
 
-            if(!libpqIsTransactionIdle(curr))
+            rc = libpqEndApplicationTransaction(curr, cmd);
+            if(rc == SQL_ERROR)
             {
-                rc = libpqExecuteTransactionCommand(curr, cmd, TRUE);
-
-                if(rc == SQL_ERROR)
-                    break;
+                break;
             }
 
             curr = next;

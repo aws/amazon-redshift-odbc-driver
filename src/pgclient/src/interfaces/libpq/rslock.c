@@ -277,7 +277,25 @@ SEM_HANDLE rsCreateBinarySem(int initialState)
 #ifdef WIN32
     hSem = CreateSemaphore(NULL, initialState,1, NULL); // Get the sem in signal/non-signal state.
 #endif
-#if defined LINUX 
+#if defined LINUX && defined __APPLE__
+    hSem = (SEM_HANDLE)rs_calloc(1, sizeof(RS_POSIX_SEM));
+    if(hSem)
+    {
+        if(pthread_mutex_init(&hSem->mutex, NULL) != 0)
+        {
+            hSem = rs_free(hSem);
+        }
+        else if(pthread_cond_init(&hSem->cond, NULL) != 0)
+        {
+            pthread_mutex_destroy(&hSem->mutex);
+            hSem = rs_free(hSem);
+        }
+        else
+        {
+            hSem->count = (initialState > 0) ? (unsigned int)initialState : 0;
+        }
+    }
+#elif defined LINUX
     int rc;
     hSem = rs_calloc(1,sizeof(sem_t));
     rc = sem_init(hSem, 0, initialState);
@@ -313,7 +331,29 @@ int rsLockSem(SEM_HANDLE hSem)
         rc = FALSE;
 #endif
 
-#if defined LINUX 
+#if defined LINUX && defined __APPLE__
+    if(hSem && pthread_mutex_lock(&hSem->mutex) == 0)
+    {
+        rc = TRUE;
+        while(hSem->count == 0)
+        {
+            if(pthread_cond_wait(&hSem->cond, &hSem->mutex) != 0)
+            {
+                rc = FALSE;
+                break;
+            }
+        }
+        if(rc)
+        {
+            hSem->count--;
+        }
+        pthread_mutex_unlock(&hSem->mutex);
+    }
+    else
+    {
+        rc = FALSE;
+    }
+#elif defined LINUX
     if(hSem)
     {
         rc = sem_wait(hSem);
@@ -344,7 +384,22 @@ int rsUnlockSem(SEM_HANDLE hSem)
         rc = 1;
 #endif
 
-#if defined LINUX 
+#if defined LINUX && defined __APPLE__
+    if(hSem)
+    {
+        rc = (pthread_mutex_lock(&hSem->mutex) == 0) ? TRUE : FALSE;
+        if(rc)
+        {
+            hSem->count++;
+            pthread_cond_signal(&hSem->cond);
+            pthread_mutex_unlock(&hSem->mutex);
+        }
+    }
+    else
+    {
+        rc = 1;
+    }
+#elif defined LINUX
     if(hSem)
     {
         rc = sem_post(hSem);
@@ -375,7 +430,19 @@ int rsDestroySem(SEM_HANDLE hSem)
         rc = 1;
 #endif
 
-#if defined LINUX 
+#if defined LINUX && defined __APPLE__
+    if(hSem)
+    {
+        int rcCond = pthread_cond_destroy(&hSem->cond);
+        int rcMutex = pthread_mutex_destroy(&hSem->mutex);
+        rc = (rcCond == 0 && rcMutex == 0) ? TRUE : FALSE;
+        hSem = rs_free(hSem);
+    }
+    else
+    {
+        rc = 1;
+    }
+#elif defined LINUX
     if(hSem)
     {
         rc = sem_destroy(hSem);

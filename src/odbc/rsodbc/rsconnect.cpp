@@ -229,12 +229,14 @@ SQLRETURN  SQL_API RS_ENV_INFO::RS_SQLAllocConnect(SQLHENV phenv,
             pConn->pCmdBuf =   (RS_STR_BUF *)rs_calloc(1, sizeof(RS_STR_BUF));
             pConn->hSemMultiStmt = rsCreateBinarySem(1);
             pConn->hApiMutex = rsCreateMutex();
+            pConn->hStmtListMutex = rsCreateMutex();
 
             if(pConn->pConnectProps == NULL
                 || pConn->pConnAttr == NULL
                 || pConn->pCmdBuf == NULL
                 || pConn->hSemMultiStmt == NULL
                 || pConn->hApiMutex == NULL
+                || pConn->hStmtListMutex == NULL
             )
             {
                 rc = SQL_ERROR;
@@ -281,6 +283,12 @@ error:
         {
             rsDestroyMutex(pConn->hApiMutex);
             pConn->hApiMutex = NULL;
+        }
+
+        if(pConn->hStmtListMutex)
+        {
+            rsDestroyMutex(pConn->hStmtListMutex);
+            pConn->hStmtListMutex = NULL;
         }
 
         if(pConn->hSemMultiStmt)
@@ -1941,6 +1949,12 @@ SQLRETURN  SQL_API SQLDisconnect(SQLHDBC phdbc)
         {
             libpqDisconnect(pConn);
 
+            // The socket is closed, so no server cursor is left. No statement
+            // still on the connection may keep its cursor flags into a later
+            // SQLConnect on this handle.
+            if(pConn->pConnectProps->iUseDeclareFetch)
+                libpqResetPortalsOnDisconnect(pConn);
+
             pConn->iStatus = RS_CLOSE_CONNECTION;
         }
 
@@ -2070,6 +2084,10 @@ SQLRETURN  SQL_API RS_CONN_INFO::RS_SQLFreeConnect(SQLHDBC phdbc)
         // Delete API mutex
         rsDestroyMutex(pConn->hApiMutex);
         pConn->hApiMutex = NULL;
+
+        // Delete statement list mutex
+        rsDestroyMutex(pConn->hStmtListMutex);
+        pConn->hStmtListMutex = NULL;
 
         // Delete sem
         rsDestroySem(pConn->hSemMultiStmt);
@@ -2557,6 +2575,26 @@ SQLRETURN  SQL_API RS_STMT_INFO::RS_SQLFreeStmt(SQLHSTMT phstmt,
         {
             // Free execution thread, if any
             waitAndFreeExecThread(pStmt, (iInternalFlag) ? FALSE : TRUE);
+
+            // Close an open portal first. A portal can be bound to this
+            // handle's prepared statement, so it is closed (and its implicit
+            // transaction committed) before that statement is deallocated.
+            // An internal drop (SQLFreeConnect, or a catalog statement, which
+            // never opens a portal) does not join the execute thread, so it
+            // must not wait for the connection lock that thread may hold. The
+            // connection is being torn down and the server drops the portal
+            // with the session, so only the portal state is cleared.
+            if (pStmt->iPortalActive)
+            {
+                if (iInternalFlag)
+                {
+                    libpqForgetPortal(pStmt);
+                }
+                else
+                {
+                    libpqPortalClose(pStmt, TRUE);
+                }
+            }
 
             // Release prepared stmt in the server
             libpqClosePreparedStatement(pStmt, TRUE, TRUE);

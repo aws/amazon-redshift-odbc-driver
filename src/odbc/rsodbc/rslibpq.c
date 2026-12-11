@@ -44,6 +44,19 @@ static_assert(RS_SSL_USER_DEFAULT_CERT_PATH_MAX == MAXPGPATH,
  * is at most: 12 prefix + 18 hex digits + NUL = 31 chars. 64 is generous. */
 #define RS_PORTAL_NAME_BUF_SIZE 64
 
+/**
+ * @brief Start of the HY000 error when an open UseDeclareFetch cursor in the
+ *        driver's transaction (autocommit on) blocks another operation.
+ */
+#define RS_PORTAL_BUSY_TEXT "Connection is busy with an open UseDeclareFetch cursor on another statement. "
+
+/**
+ * @brief Buffer size for the server statement name. A prepared execution binds
+ *        the statement created by SQLPrepare (szServerStmtName), which can
+ *        hold up to MAX_IDEN_LEN - 1 characters.
+ */
+#define RS_STMT_NAME_BUF_SIZE MAX_IDEN_LEN
+
 /* A suspended portal returning zero rows on a batch re-fetch is a protocol
  * contradiction (suspended means the server stopped only because it hit
  * the row limit, not because it ran out of data). Retry immediately, up
@@ -1205,6 +1218,21 @@ int libpqIsTransactionIdle(RS_CONN_INFO *pConn)
     return(pgTxnStatus == PQTRANS_IDLE);
 }
 
+/**
+ * @brief Tell whether the server aborted the open transaction.
+ *
+ * After an error inside a transaction the server rejects every command until
+ * COMMIT or ROLLBACK, and the cursors of that transaction can no longer be
+ * read.
+ *
+ * @param pConn Connection handle
+ * @return 1 when the transaction status is PQTRANS_INERROR
+ */
+static int libpqIsTransactionAborted(RS_CONN_INFO *pConn)
+{
+    return PQtransactionStatus(pConn->pgConn) == PQTRANS_INERROR;
+}
+
 /*====================================================================================================================================================*/
 
 /**
@@ -1471,9 +1499,484 @@ libpqExecuteDirectOrPreparedThreadProc(void *pArg)
 /*====================================================================================================================================================*/
 
 /**
- * @brief Close any open portal belonging to another statement on this connection.
+ * @brief Decide whether another statement's open portal stops a new execution.
  *
- * Ensures only one portal is active per connection at a time.
+ * Pure function so the rule can be unit tested without a connection. The
+ * policy is described at prepareOtherPortalsForExecution.
+ *
+ * The rule is the same under autocommit on and off: while a portal still
+ * has rows on the server, Redshift does not answer any other query on the
+ * session (a simple query never returns; Parse fails and aborts the
+ * transaction), so nothing else may be sent.
+ *
+ * @param iPortalActive    The other statement has an open portal
+ * @param iPortalSuspended That portal still has rows on the server
+ * @return 1 when the new execution must be refused, otherwise 0
+ */
+int portalBlocksOtherExecution(int iPortalActive, int iPortalSuspended)
+{
+    return iPortalActive && iPortalSuspended;
+}
+
+/**
+ * @brief Find another statement whose UseDeclareFetch cursor still has rows
+ *        on the server (portalBlocksOtherExecution).
+ *
+ * @warning The caller holds hSemMultiStmt and hStmtListMutex.
+ *
+ * @param pConn Connection handle
+ * @param pSelf The statement about to use the connection (skipped)
+ * @return The blocking statement, or NULL
+ */
+static RS_STMT_INFO *findBlockingPortal(RS_CONN_INFO *pConn, RS_STMT_INFO *pSelf)
+{
+    for (RS_STMT_INFO *pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (pCur != pSelf && portalBlocksOtherExecution(pCur->iPortalActive, pCur->iPortalSuspended)) {
+            return pCur;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief Tell whether the connection's open transaction is one the driver
+ *        started for a UseDeclareFetch cursor under autocommit.
+ *
+ * Such a transaction is not the application's, so SQLEndTran must not end it:
+ * committing would destroy the cursor while the application is still reading
+ * it. The driver commits it itself when the cursor closes. Only possible with
+ * UseDeclareFetch on, the only mode that opens portals.
+ *
+ * @param pConn Connection handle
+ * @return 1 if a statement has an open portal in a driver-started transaction
+ */
+int libpqHasDriverPortalTransaction(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+    int found = 0;
+
+    if (!pConn) {
+        return found;
+    }
+
+    // The list mutex keeps another thread from freeing a statement while
+    // this walk reads it (see hStmtListMutex).
+    rsLockMutex(pConn->hStmtListMutex);
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (pCur->iPortalActive && pCur->iPortalNeedsCommit) {
+            RS_LOG_DEBUG("PORTAL", "Open transaction is the cursor's own (autocommit on): portal=_rs_portal_%p",
+                         (void *)pCur);
+            found = 1;
+            break;
+        }
+    }
+    rsUnlockMutex(pConn->hStmtListMutex);
+    return found;
+}
+
+/**
+ * @brief Give the application the transactions of open UseDeclareFetch
+ *        cursors when it turns autocommit off.
+ *
+ * Under autocommit on, the driver starts a transaction for each cursor and
+ * commits it when the cursor closes. Once autocommit is off, the open
+ * transaction is the application's: the cursors stay open, the driver
+ * commits nothing when they close, and the application's commit or rollback
+ * ends them, the same as for a cursor opened with autocommit off. The new
+ * autocommit value is stored under the same lock, so a cursor another
+ * thread opens in between cannot start a driver transaction under
+ * autocommit off.
+ *
+ * @param pConn Connection handle
+ */
+void libpqAdoptPortalTransactions(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+
+    if (!pConn) {
+        return;
+    }
+
+    rsLockSem(pConn->hSemMultiStmt);
+    rsLockMutex(pConn->hStmtListMutex);  // order: hSemMultiStmt, then the list mutex
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (pCur->iPortalActive && pCur->iPortalNeedsCommit) {
+            RS_LOG_DEBUG("PORTAL", "Autocommit off, cursor joins the application transaction: portal=_rs_portal_%p",
+                         (void *)pCur);
+            pCur->iPortalNeedsCommit = 0;
+        }
+    }
+    pConn->pConnAttr->iAutoCommit = SQL_AUTOCOMMIT_OFF;
+    rsUnlockMutex(pConn->hStmtListMutex);
+    rsUnlockSem(pConn->hSemMultiStmt);
+}
+
+/**
+ * @brief Update the driver's cursor state after the application's COMMIT or
+ *        ROLLBACK ended the transaction.
+ *
+ * The server already dropped the portals (server-side cursors) of that
+ * transaction; Redshift has no WITH HOLD. What is left is driver state: each
+ * statement still marks its cursor open, and a statement the driver created
+ * for direct execution still exists on the server (prepared statements
+ * outlive transactions). If the marks stayed, the next batch would be asked
+ * of a portal that is gone, which fails and aborts the next transaction.
+ * So for each such statement this clears the marks and closes the
+ * driver-created statement (libpqPortalClose; its Close('P') for a portal
+ * the server already dropped is answered without error), and a cursor that
+ * still had rows on the server is marked, so its next fetch past the rows in
+ * memory fails locally with 24000.
+ *
+ * @warning Caller must hold pConn->hSemMultiStmt: the closes are sent on the
+ * connection, and without it another thread's statement could send its own
+ * messages in between, or open a cursor this walk then treats as ended.
+ *
+ * @note Holds hStmtListMutex while the cursors are closed on the server, so
+ * addStatement and removeStatement on other threads wait for these round
+ * trips (see hStmtListMutex).
+ *
+ * @param pConn Connection handle
+ */
+static void endApplicationTransactionPortals(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+
+    if (!pConn) {
+        return;
+    }
+
+    rsLockMutex(pConn->hStmtListMutex);  // order: hSemMultiStmt, then the list mutex
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (pCur->iPortalActive && !pCur->iPortalNeedsCommit) {
+            int iHadRowsLeft = pCur->iPortalSuspended;
+
+            RS_LOG_DEBUG("PORTAL", "Transaction ended, closing cursor: portal=_rs_portal_%p rowsLeft=%d",
+                         (void *)pCur, iHadRowsLeft);
+            libpqPortalClose(pCur, FALSE);  // FALSE: caller holds the lock
+            pCur->iPortalEndedByTransaction = iHadRowsLeft;
+        }
+    }
+    rsUnlockMutex(pConn->hStmtListMutex);
+}
+
+/**
+ * @brief Close the application-transaction cursors that still have rows on
+ *        the server, before the application's COMMIT or ROLLBACK is sent.
+ *
+ * Redshift keeps the backend of a suspended portal that reads compute-node
+ * data waiting for that portal's next Execute. A simple query sent in that
+ * state is refused ("Invalid protocol sequence 'Q' while in PortalSuspended
+ * state") and no ReadyForQuery follows, so the COMMIT would never return.
+ * Close('P') is accepted in that state. The transaction end destroys these
+ * cursors anyway, so closing them first loses nothing; each one is marked so
+ * its next fetch past the rows in memory fails with 24000.
+ *
+ * @warning Caller must hold pConn->hSemMultiStmt.
+ *
+ * @note Holds hStmtListMutex while the cursors are closed on the server, so
+ * addStatement and removeStatement on other threads wait for these round
+ * trips (see hStmtListMutex).
+ *
+ * @param pConn Connection handle
+ */
+static void closeSuspendedApplicationPortals(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+
+    if (!pConn) {
+        return;
+    }
+
+    rsLockMutex(pConn->hStmtListMutex);  // order: hSemMultiStmt, then the list mutex
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (pCur->iPortalActive && pCur->iPortalSuspended && !pCur->iPortalNeedsCommit) {
+            RS_LOG_DEBUG("PORTAL", "Transaction ending, closing cursor with rows left: portal=_rs_portal_%p",
+                         (void *)pCur);
+            libpqPortalClose(pCur, FALSE);  // FALSE: caller holds the lock
+            pCur->iPortalEndedByTransaction = 1;
+        }
+    }
+    rsUnlockMutex(pConn->hStmtListMutex);
+}
+
+/**
+ * @brief End the application-transaction cursors when no transaction is open.
+ *
+ * A server cursor exists only inside a transaction, so when the connection is
+ * idle, every cursor still marked open in the application's transaction is
+ * gone. This also covers a COMMIT or ROLLBACK sent as SQL text, which does not
+ * go through SQLEndTran, and a failed COMMIT that left the transaction open
+ * (then nothing is closed).
+ *
+ * @warning Caller must hold pConn->hSemMultiStmt and not the list mutex.
+ *
+ * @param pConn Connection handle
+ */
+static void endPortalsOfEndedTransaction(RS_CONN_INFO *pConn)
+{
+    if (libpqIsTransactionIdle(pConn)) {
+        endApplicationTransactionPortals(pConn);
+    }
+}
+
+/**
+ * @brief Make room for a connection attribute change that the server applies
+ *        to the session, such as SQL_ATTR_TXN_ISOLATION.
+ *
+ * Under autocommit on, a UseDeclareFetch cursor runs in a transaction the
+ * driver started. That transaction is not the application's, so it must not
+ * make the attribute look blocked by an open transaction. The same rule as for
+ * another statement applies: while such a cursor still has rows on the server
+ * the change is refused with HY000, and a fully read one is closed and
+ * committed first.
+ *
+ * @note Holds hStmtListMutex while the cursors are closed on the server, so
+ * addStatement and removeStatement on other threads wait for these round
+ * trips (see hStmtListMutex).
+ *
+ * @param pConn Connection handle
+ * @return SQL_SUCCESS, or SQL_ERROR with the error on the connection
+ */
+SQLRETURN libpqFreeDriverPortalTransaction(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+    SQLRETURN rc = SQL_SUCCESS;
+
+    if (!pConn) {
+        return SQL_ERROR;
+    }
+    if (!pConn->pConnectProps->iUseDeclareFetch) {
+        return SQL_SUCCESS;
+    }
+
+    rsLockSem(pConn->hSemMultiStmt);
+    rsLockMutex(pConn->hStmtListMutex);
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        if (portalBlocksOtherExecution(pCur->iPortalActive, pCur->iPortalSuspended)) {
+            RS_LOG_ERROR("PORTAL", "Refusing attribute change, busy with portal=_rs_portal_%p",
+                         (void *)pCur);
+            addError(&pConn->pErrorList, "HY000",
+                     RS_PORTAL_BUSY_TEXT
+                     "Read all of its rows or close it before changing this attribute",
+                     0, NULL);
+            rc = SQL_ERROR;
+            break;
+        }
+    }
+    for (pCur = pConn->phstmtHead; rc == SQL_SUCCESS && pCur; pCur = pCur->pNext) {
+        if (pCur->iPortalActive && pCur->iPortalNeedsCommit) {
+            libpqPortalClose(pCur, FALSE);  // fully read: close and commit
+        }
+    }
+    rsUnlockMutex(pConn->hStmtListMutex);
+    rsUnlockSem(pConn->hSemMultiStmt);
+    return rc;
+}
+
+/**
+ * @brief Forget the portal state of every statement when the connection is
+ *        closed.
+ *
+ * SQLDisconnect closes the socket, which ends the server cursors and their
+ * transactions. It frees the application's statements first, so the list is
+ * normally empty here; any statement still on it must not keep its cursor
+ * flags, or a later SQLConnect on the same connection handle would refuse
+ * every statement with "Connection is busy". Nothing is sent to the server.
+ *
+ * @param pConn Connection handle
+ */
+void libpqResetPortalsOnDisconnect(RS_CONN_INFO *pConn)
+{
+    RS_STMT_INFO *pCur;
+
+    if (!pConn) {
+        return;
+    }
+
+    // hSemMultiStmt first, then the list mutex, like every other walk: an
+    // execution on another thread sets the cursor flags under hSemMultiStmt,
+    // and must not set them again after this reset.
+    rsLockSem(pConn->hSemMultiStmt);
+    rsLockMutex(pConn->hStmtListMutex);
+    for (pCur = pConn->phstmtHead; pCur; pCur = pCur->pNext) {
+        libpqForgetPortal(pCur);
+    }
+    rsUnlockMutex(pConn->hStmtListMutex);
+    rsUnlockSem(pConn->hSemMultiStmt);
+}
+
+/**
+ * @brief Clear the portal state of one statement without contacting the
+ *        server.
+ *
+ * Used when the server side of the portal is gone or is about to go with the
+ * session: after SQLDisconnect, and for an internal SQL_DROP while the
+ * connection is torn down.
+ *
+ * @param pStmt Statement handle
+ */
+void libpqForgetPortal(RS_STMT_INFO *pStmt)
+{
+    if (!pStmt) {
+        return;
+    }
+    pStmt->iPortalActive = 0;
+    pStmt->iPortalSuspended = 0;
+    pStmt->iPortalNeedsCommit = 0;
+    pStmt->iPortalOwnsStmt = 0;
+    pStmt->iPortalCancelRequested = 0;
+    pStmt->iPortalFetchInFlight = 0;
+    pStmt->iPortalEndedByTransaction = 0;
+}
+
+/**
+ * @brief Tell whether the statement's current result is read through a portal.
+ *
+ * Used by SQLRowCount and SQL_DIAG_CURSOR_ROW_COUNT: only one batch is ever in
+ * memory, so the total row count is unknown, also after the portal closes.
+ *
+ * @param pStmt Statement handle
+ * @return 1 when the result is (or was) read through a portal
+ */
+int libpqIsPortalResult(RS_STMT_INFO *pStmt)
+{
+    return pStmt && (pStmt->iPortalActive
+                     || (pStmt->pResultHead && pStmt->pResultHead->iFromPortal));
+}
+
+/**
+ * @brief Commit or roll back the application's transaction (SQLEndTran).
+ *
+ * Does nothing when no transaction is open, or when the open one is the
+ * driver's own cursor transaction (libpqHasDriverPortalTransaction). With
+ * UseDeclareFetch on, that check and the command run under hSemMultiStmt, so
+ * a cursor another thread is opening at the same moment is seen before
+ * COMMIT is sent. With it off, no cursors exist.
+ *
+ * @param pConn Connection handle
+ * @param cmd   COMMIT or ROLLBACK
+ * @return SQL_SUCCESS, or SQL_ERROR with the error on the connection
+ */
+SQLRETURN libpqEndApplicationTransaction(RS_CONN_INFO *pConn, char *cmd)
+{
+    SQLRETURN rc = SQL_SUCCESS;
+
+    if (!pConn->pConnectProps->iUseDeclareFetch) {
+        if (!libpqIsTransactionIdle(pConn)) {
+            rc = libpqExecuteTransactionCommand(pConn, cmd, TRUE);
+        }
+        return rc;
+    }
+
+    rsLockSem(pConn->hSemMultiStmt);
+    pgWaitForCscThreadToFinish(pConn->pgConn, FALSE);
+    if (!libpqIsTransactionIdle(pConn) && !libpqHasDriverPortalTransaction(pConn)) {
+        closeSuspendedApplicationPortals(pConn);  // Redshift refuses COMMIT next to a suspended portal
+        rc = libpqExecuteTransactionCommand(pConn, cmd, FALSE);  // FALSE: lock held
+        endPortalsOfEndedTransaction(pConn);  // only when the transaction really ended
+    }
+    rsUnlockSem(pConn->hSemMultiStmt);
+    return rc;
+}
+
+/**
+ * @brief SQLCancel on a UseDeclareFetch cursor that still has rows on the server.
+ *
+ * The cursor's batches are read during SQLFetch, so the query is still being
+ * processed.
+ *  - A batch is being read right now (SQLFetch on another thread): the server
+ *    is asked to cancel it and that fetch fails with HY008.
+ *  - No batch is being read: the cursor is closed here and its transaction
+ *    committed, so the connection is free when SQLCancel returns. The next
+ *    SQLFetch cannot be relied on to do it, because some driver managers
+ *    (unixODBC) answer it themselves after SQLCancel.
+ *
+ * @note A server cancel applies to the connection, not to one statement.
+ * Other statements are refused while this cursor has rows left, so the
+ * cancel cannot land on another cursor; one that arrives after this batch
+ * finished stops this cursor's next batch.
+ *
+ * @param pStmt Statement with an open, suspended portal
+ * @return SQL_SUCCESS, or SQL_ERROR when the cancel request could not be sent
+ */
+SQLRETURN libpqCancelPortal(RS_STMT_INFO *pStmt)
+{
+    if (!pStmt) {
+        RS_LOG_ERROR("PORTAL", "SQLCancel: invalid statement handle");
+        return SQL_INVALID_HANDLE;
+    }
+    RS_CONN_INFO *pConn = pStmt->phdbc;
+
+    // Set first, then read iPortalFetchInFlight; the fetch does the reverse.
+    // Both are sequentially consistent (RsAtomicInt), so either this sees the
+    // read in flight and cancels it on the server, or the fetch sees the flag
+    // before it sends. If the server cancel arrives after that batch already
+    // finished, the flag still stops the next batch.
+    pStmt->iPortalCancelRequested = 1;
+    if (pStmt->iPortalFetchInFlight) {
+        RS_LOG_DEBUG("PORTAL", "SQLCancel: a batch is being read, cancelling it on the server: portal=_rs_portal_%p",
+                     (void *)pStmt);
+        SQLRETURN rc = libpqCancelQuery(pStmt);
+        if (rc == SQL_ERROR) {
+            // The cancel did not reach the server: SQLCancel reports the
+            // failure, so the cursor must not stop at its next batch either.
+            pStmt->iPortalCancelRequested = 0;
+        }
+        return rc;
+    }
+
+    // Autocommit off: the cursor is in the application's transaction and is
+    // not closed here: closing would wait for the connection lock, which
+    // another statement holds for its whole query. It stays open, so it still
+    // refuses other statements on the connection (findBlockingPortal) until
+    // the application closes it or ends the transaction. The flag set above
+    // stops it: its next batch read fails with HY008 and closes it, as do
+    // closing the cursor and ending the transaction.
+    if (!pStmt->iPortalNeedsCommit) {
+        RS_LOG_DEBUG("PORTAL", "SQLCancel: no batch being read, the cursor stops at its next batch (autocommit off): portal=_rs_portal_%p",
+                     (void *)pStmt);
+        return SQL_SUCCESS;
+    }
+
+    // No batch is being read, so nothing runs on the server. Take the
+    // connection lock only now: a fetch holds it for the whole batch read,
+    // and waiting for it above would delay the server cancel. If a fetch
+    // starts right after the check above, it sees the flag set above and
+    // fails (closing the cursor) before it sends, so this wait is short.
+    RS_LOG_DEBUG("PORTAL", "SQLCancel: no batch being read, closing the cursor: portal=_rs_portal_%p",
+                 (void *)pStmt);
+    rsLockSem(pConn->hSemMultiStmt);
+    int iWasActive = pStmt->iPortalActive;
+    libpqPortalClose(pStmt, FALSE);  // FALSE: lock held; no-op if a fetch already closed it
+    // The cursor is closed, but the rows already read are still returned and the
+    // application must see the cancel when they run out (HY008, see SQLFetch).
+    pStmt->iPortalCancelRequested = iWasActive;
+    // With EnforceSingleStatement this statement owns the connection until its
+    // cursor is closed. The cursor is closed now, but a driver manager may
+    // answer the application's later SQLCloseCursor itself (24000) so the
+    // release there would never run: give the connection back here.
+    if (iWasActive) {
+        releaseConnectionFromStatement(pStmt);
+    }
+    rsUnlockSem(pConn->hSemMultiStmt);
+    return SQL_SUCCESS;
+}
+
+/**
+ * @brief Make room for a new execution next to other statements' open portals.
+ *
+ * Only used with UseDeclareFetch, the only mode that opens portals.
+ *  - If a portal still has rows on the server, the new execution is refused
+ *    with HY000, under autocommit on and off. This covers every execution,
+ *    catalog functions (SQLTables, SQLColumns) included, and SQLPrepare
+ *    (libpqPrepareOnThread). Redshift does not answer another query while a
+ *    portal on compute-node data is suspended: a simple query never returns,
+ *    and Parse fails and aborts the transaction. The application must read
+ *    the rest or close that cursor first, or use another connection.
+ *  - Autocommit on: a fully read portal is closed and the driver's
+ *    transaction committed before the new statement runs.
+ *  - Autocommit off: a fully read portal is already closed; the
+ *    application's transaction stays open until it commits or rolls back.
  *
  * @warning Caller MUST call rsLockSem(pConn->hSemMultiStmt) before calling
  * this function, and rsUnlockSem(pConn->hSemMultiStmt) after it returns.
@@ -1493,19 +1996,112 @@ libpqExecuteDirectOrPreparedThreadProc(void *pArg)
  * itself is the one that originally acquired the lock, rather than done
  * unconditionally inside this function.
  *
+ * @note Holds hStmtListMutex while the cursors are closed on the server, so
+ * addStatement and removeStatement on other threads wait for these round
+ * trips (see hStmtListMutex).
+ *
  * @param pConn  The connection to scan
- * @param pSelf  The statement about to execute/open its own portal (skipped)
+ * @param pSelf  The statement about to execute (skipped; adds the error)
+ * @return SQL_SUCCESS to go ahead, SQL_ERROR when the execution is refused
  */
-static void closeOtherPortalsOnConnection(RS_CONN_INFO *pConn, RS_STMT_INFO *pSelf)
+static SQLRETURN prepareOtherPortalsForExecution(RS_CONN_INFO *pConn, RS_STMT_INFO *pSelf)
 {
-    RS_STMT_INFO *pCur = pConn->phstmtHead;
+    RS_STMT_INFO *pCur;
+    SQLRETURN rc = SQL_SUCCESS;
 
-    while (pCur) {
-        if (pCur != pSelf && pCur->iPortalActive) {
+    // A COMMIT or ROLLBACK sent as SQL text by the previous statement ended
+    // the application's transaction and its cursors.
+    endPortalsOfEndedTransaction(pConn);
+
+    // The list mutex keeps another thread from freeing a statement while
+    // these walks read it. Order: hSemMultiStmt (held by the caller), then
+    // the list mutex. Nothing below takes the list mutex again. It is
+    // released on every way out, also if adding the error throws.
+    rsLockMutex(pConn->hStmtListMutex);
+    auto unlockList = make_scope_exit([pConn]() noexcept { rsUnlockMutex(pConn->hStmtListMutex); });
+
+    // Check first, so nothing is closed when the execution is refused.
+    pCur = findBlockingPortal(pConn, pSelf);
+    pSelf->iPortalRefusedBusy = pCur ? 1 : 0;
+    if (pCur) {
+        RS_LOG_ERROR("PORTAL", "Refusing execution of stmt %p, busy with portal=_rs_portal_%p",
+                     (void *)pSelf, (void *)pCur);
+        addError(&pSelf->pErrorList, "HY000",
+                 RS_PORTAL_BUSY_TEXT
+                 "Read all of its rows or close it before running another statement "
+                 "on this connection, or use another connection",
+                 0, NULL);
+        rc = SQL_ERROR;
+    }
+
+    for (pCur = pConn->phstmtHead; rc == SQL_SUCCESS && pCur; pCur = pCur->pNext) {
+        if (pCur != pSelf && pCur->iPortalActive && pCur->iPortalNeedsCommit) {
+            // Fully read: close and commit, so the new statement does not run
+            // inside the driver's transaction.
             libpqPortalClose(pCur, FALSE);  // FALSE: caller already holds the lock
         }
-        pCur = pCur->pNext;
     }
+
+    return rc;
+}
+
+/**
+ * @brief Refuse a new execution or SQLPrepare before anything is done for it,
+ *        when another statement's UseDeclareFetch cursor still has rows on the
+ *        server.
+ *
+ * Callers run this before makeItReadyForNewQueryExecution, which sends a
+ * Close for the statement's old prepared query. That message must not go out
+ * next to a suspended portal: the server may not answer it, and the driver
+ * would forget a prepared statement that is still on the server (a later
+ * SQLPrepare on the handle then fails with "already exists"). A refused
+ * statement sends nothing and keeps its state. The same rule is checked again
+ * under the lock when the execution starts (prepareOtherPortalsForExecution,
+ * libpqPrepareOnThread), in case another thread opened a cursor in between.
+ *
+ * @param pStmt    The statement about to execute or prepare
+ * @param iPrepare TRUE for SQLPrepare, FALSE for an execution; picks the text
+ * @return SQL_ERROR (HY000 added) when refused, otherwise SQL_SUCCESS
+ */
+SQLRETURN libpqRefuseIfConnectionBusy(RS_STMT_INFO *pStmt, int iPrepare)
+{
+    RS_CONN_INFO *pConn = pStmt->phdbc;
+    RS_STMT_INFO *pBlocking;
+
+    if (!pConn->pConnectProps->iUseDeclareFetch) {
+        return SQL_SUCCESS;
+    }
+
+    rsLockSem(pConn->hSemMultiStmt);
+    auto unlockSem = make_scope_exit([pConn]() noexcept { rsUnlockSem(pConn->hSemMultiStmt); });
+
+    // A COMMIT or ROLLBACK sent as SQL text ended the cursors it covered.
+    endPortalsOfEndedTransaction(pConn);
+
+    rsLockMutex(pConn->hStmtListMutex);
+    pBlocking = findBlockingPortal(pConn, pStmt);
+    rsUnlockMutex(pConn->hStmtListMutex);
+    if (!pBlocking) {
+        return SQL_SUCCESS;
+    }
+
+    RS_LOG_ERROR("PORTAL", "Refusing %s of stmt %p before cleanup, busy with portal=_rs_portal_%p",
+                 iPrepare ? "SQLPrepare" : "execution", (void *)pStmt, (void *)pBlocking);
+    pStmt->iPortalRefusedBusy = 1;
+    if (iPrepare) {
+        addError(&pStmt->pErrorList, "HY000",
+                 RS_PORTAL_BUSY_TEXT
+                 "Read all of its rows or close it before preparing another statement "
+                 "on this connection, or use another connection",
+                 0, NULL);
+    } else {
+        addError(&pStmt->pErrorList, "HY000",
+                 RS_PORTAL_BUSY_TEXT
+                 "Read all of its rows or close it before running another statement "
+                 "on this connection, or use another connection",
+                 0, NULL);
+    }
+    return SQL_ERROR;
 }
 
 //---------------------------------------------------------------------------------------------------------igarish
@@ -1531,9 +2127,12 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
         return paramTypes.empty() ? nullptr : paramTypes.data();
     };
 
-    // Close any other statement's open portal on this connection before executing.
-    // Ensures one portal per connection — DML from this handle won't accidentally
-    // run inside another statement's hidden transaction. Done inside the same
+    // Check other statements' open portals before executing (UseDeclareFetch
+    // only): an unread cursor in a transaction the driver started (autocommit
+    // on) refuses this execution, a fully read one is closed and committed,
+    // and cursors in the application's transaction (autocommit off) stay
+    // open. See prepareOtherPortalsForExecution. This keeps this statement
+    // out of another statement's hidden transaction. Done inside the same
     // lock acquisition as the rest of this function's execution (below), with
     // no unlock in between, so no other statement can open its own portal in
     // the gap between this check and this statement opening its own portal.
@@ -1551,7 +2150,11 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
 
         if (pConn->pConnectProps->iUseDeclareFetch)
         {
-            closeOtherPortalsOnConnection(pConn, pStmt);
+            rc = prepareOtherPortalsForExecution(pConn, pStmt);
+            if (rc == SQL_ERROR)
+            {
+                goto error;
+            }
         }
     }
 
@@ -1821,9 +2424,10 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
                         else
                             nParams = iNumBindParams;
 
-                        // Extended Query Protocol: use portal for eligible SELECT queries
-                        // Only when UseDeclareFetch=1, no bind params, not prepared, not catalog/function call
-                        // Portal Execute is forward-only, so exclude scrollable cursors.
+                        // Extended Query Protocol: use portal for eligible SELECT queries.
+                        // Rules are in portalFetchIneligibleReason: UseDeclareFetch=1, one
+                        // forward-only SELECT/WITH result, no array binding or multi-row INSERT,
+                        // not a CALL or catalog query.
                         //
                         // Refcursor handling is consistent with the StreamingCursorRows path:
                         // neither batched-fetch mode auto-expands a refcursor. The streaming
@@ -1833,21 +2437,53 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
                         // yields the raw refcursor under either batched mode (see the shared
                         // TODO on the refcursor block below). Procedure CALLs are excluded here
                         // via iFunctionCall and keep their normal expansion on the Simple Query
-                        // path. Eligibility is decided per statement by isQueryEligibleForPortalFetch.
-                        if (pConn->pConnectProps->iUseDeclareFetch
-                            && !executePrepared
-                            && !pStmt->iFunctionCall
-                            && !pStmt->iCatalogQuery
-                            && nParams == 0
-                            && pszCmd
-                            && pStmt->pStmtAttr->iCursorType == SQL_CURSOR_FORWARD_ONLY
-                            && isQueryEligibleForPortalFetch(pszCmd))
+                        // path.
+                        //
+                        // Prepared statements (SQLPrepare + SQLExecute) bind the application's
+                        // server statement (szServerStmtName) instead of parsing a new one. Their
+                        // SQL text was checked at SQLPrepare (iPreparedSingleQuery): it may sit in
+                        // the application's buffer, which can change after SQLPrepare returns.
+                        // Bound parameters are forwarded to Bind for both direct and prepared calls.
                         {
-                            // Lock is already held by this function, pass FALSE to avoid deadlock.
-                            // Like the streaming-cursor path, batched fetch does not auto-expand
-                            // refcursors, so we skip the shared refcursor block by returning here.
-                            rc = libpqExecuteWithPortal(pStmt, pszCmd, FALSE);
-                            goto error;
+                            // The SQL text is only checked with UseDeclareFetch on, so
+                            // nothing changes (no parse, no DEBUG line) when it is off.
+                            int iSingleQuery = !pConn->pConnectProps->iUseDeclareFetch ? 0
+                                : executePrepared ? pStmt->iPreparedSingleQuery
+                                : isQueryEligibleForPortalFetch(pszCmd);
+
+                            const char *pszIneligible = portalFetchIneligibleReason(
+                                    pConn->pConnectProps->iUseDeclareFetch,
+                                    pStmt->iFunctionCall,
+                                    pStmt->iCatalogQuery,
+                                    iMultiInsert,
+                                    iArrayBinding,
+                                    pStmt->pStmtAttr->iCursorType,
+                                    iSingleQuery);
+
+                            // Say why UseDeclareFetch did not apply, since the fallback
+                            // reads the whole result into memory. When the SQL text is
+                            // not a single query, isQueryEligibleForPortalFetch has
+                            // already logged why, so do not log it again.
+                            if (pszIneligible != NULL && iSingleQuery)
+                            {
+                                RS_LOG_DEBUG("PORTAL",
+                                             "UseDeclareFetch not used, the whole result is read: %s (prepared=%d, params=%d)",
+                                             pszIneligible, executePrepared, nParams);
+                            }
+
+                            if (pszIneligible == NULL)
+                            {
+                                // Lock is already held by this function, pass FALSE to avoid deadlock.
+                                // Like the streaming-cursor path, batched fetch does not auto-expand
+                                // refcursors, so we skip the shared refcursor block by returning here.
+                                // A NULL command tells the portal path to bind the prepared statement.
+                                rc = libpqExecuteWithPortal(
+                                    pStmt, executePrepared ? NULL : pszCmd, nParams,
+                                    executePrepared ? NULL : getParamTypesPtr(),
+                                    (const char *const *)ppBindParamVals, piParamFormats,
+                                    FALSE);
+                                goto error;
+                            }
                         }
 
                         // Look for whether to execute BEGIN or not
@@ -1864,7 +2500,7 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
                         {
                             sendStatus = (!executePrepared) ? ( (iNumBindParams) ? PQsendQueryParams( pConn->pgConn, pszCmd, nParams, getParamTypesPtr(),(const char *const * )ppBindParamVals,NULL, piParamFormats, RS_TEXT_FORMAT)
                                                                                   : PQsendQuery(pConn->pgConn, pszCmd) )
-                                                            : PQsendQueryPrepared(pConn->pgConn, pStmt->szCursorName, nParams, (const char *const * )ppBindParamVals, NULL, piParamFormats, RS_TEXT_FORMAT);
+                                                            : PQsendQueryPrepared(pConn->pgConn, pStmt->szServerStmtName, nParams, (const char *const * )ppBindParamVals, NULL, piParamFormats, RS_TEXT_FORMAT);
 
                             if(sendStatus)
                             {
@@ -1887,7 +2523,7 @@ SQLRETURN libpqExecuteDirectOrPreparedOnThread(RS_STMT_INFO *pStmt, char *pszCmd
                             }
                           } else {
                             pgResult = pqExecPrepared(
-                                pConn->pgConn, pStmt->szCursorName, nParams,
+                                pConn->pgConn, pStmt->szServerStmtName, nParams,
                                 (const char *const *)ppBindParamVals, NULL,
                                 piParamFormats, RS_TEXT_FORMAT,
                                 pStmt->pCscStatementContext);
@@ -2471,6 +3107,34 @@ SQLRETURN libpqPrepareOnThread(RS_STMT_INFO *pStmt, char *pszCmd)
     // Wait for current csc thread to finish, if any.
     pgWaitForCscThreadToFinish(pConn->pgConn, FALSE);
 
+    // Parse next to another statement's suspended portal fails on Redshift
+    // and aborts the transaction, which ends that cursor; refuse it first
+    // (see prepareOtherPortalsForExecution).
+    if(pszCmd && pConn->pConnectProps->iUseDeclareFetch)
+    {
+        rsLockMutex(pConn->hStmtListMutex);
+        RS_STMT_INFO *pBlocking = findBlockingPortal(pConn, pStmt);
+        rsUnlockMutex(pConn->hStmtListMutex);
+        if(pBlocking)
+        {
+            RS_LOG_ERROR("PORTAL", "Refusing SQLPrepare of stmt %p, busy with portal=_rs_portal_%p",
+                         (void *)pStmt, (void *)pBlocking);
+            addError(&pStmt->pErrorList, "HY000",
+                     RS_PORTAL_BUSY_TEXT
+                     "Read all of its rows or close it before preparing another statement "
+                     "on this connection, or use another connection",
+                     0, NULL);
+            rc = SQL_ERROR;
+            goto error;
+        }
+    }
+
+    // The server statement keeps this name until it is closed, even if
+    // SQLSetCursorName renames the cursor afterwards. Set it on every prepare,
+    // also one with no SQL text: an empty name would address the server's
+    // unnamed statement, which may hold another query.
+    rs_strncpy(pStmt->szServerStmtName, pStmt->szCursorName, sizeof(pStmt->szServerStmtName));
+
     if(pszCmd)
     {
         PGresult *pgResult = NULL;
@@ -2484,7 +3148,7 @@ SQLRETURN libpqPrepareOnThread(RS_STMT_INFO *pStmt, char *pszCmd)
 			int iNoOfBindParams = countBindParams(pStmt->pStmtAttr->pAPD->pDescRecHead);
 
 			if (pStmt->iNumOfOutOnlyParams == 0 && iNoOfBindParams == 0)
-				sendStatus = pqSendPrepareAndDescribe(pConn->pgConn, pStmt->szCursorName, pszCmd, 0, NULL);
+				sendStatus = pqSendPrepareAndDescribe(pConn->pgConn, pStmt->szServerStmtName, pszCmd, 0, NULL);
             else {
                 std::vector<Oid> paramTypes = getParamTypes(
                     iNoOfBindParams,
@@ -2492,7 +3156,7 @@ SQLRETURN libpqPrepareOnThread(RS_STMT_INFO *pStmt, char *pszCmd)
                     pConn->pConnectProps);
 
                 sendStatus = pqSendPrepareAndDescribe(
-                    pConn->pgConn, pStmt->szCursorName, pszCmd,
+                    pConn->pgConn, pStmt->szServerStmtName, pszCmd,
                     iNoOfBindParams,
                     paramTypes.empty() ? nullptr
                                        : paramTypes.data());
@@ -2510,7 +3174,7 @@ SQLRETURN libpqPrepareOnThread(RS_STMT_INFO *pStmt, char *pszCmd)
         {
 			int iNoOfBindParams = countBindParams(pStmt->pStmtAttr->pAPD->pDescRecHead);
 			if(pStmt->iNumOfOutOnlyParams == 0 && iNoOfBindParams == 0)
-				pgResult = pqPrepare(pConn->pgConn, pStmt->szCursorName, pszCmd, 0, NULL);
+				pgResult = pqPrepare(pConn->pgConn, pStmt->szServerStmtName, pszCmd, 0, NULL);
             else {
                 std::vector<Oid> paramTypes = getParamTypes(
                     iNoOfBindParams,
@@ -2519,7 +3183,7 @@ SQLRETURN libpqPrepareOnThread(RS_STMT_INFO *pStmt, char *pszCmd)
 
                 // OUT parameters in the stmt
                 pgResult = pqPrepare(
-                    pConn->pgConn, pStmt->szCursorName, pszCmd,
+                    pConn->pgConn, pStmt->szServerStmtName, pszCmd,
                     iNoOfBindParams,
                     paramTypes.empty() ? nullptr
                                        : paramTypes.data());
@@ -3084,7 +3748,7 @@ SQLRETURN libpqClosePreparedStatement(RS_STMT_INFO *pStmt, int iLockRequired,
         while((pgResult = PQgetResult(pConn->pgConn)) != NULL)
             PQclear(pgResult);
 
-        if(PQsendCloseStatement(pConn->pgConn, pStmt->szCursorName))
+        if(PQsendCloseStatement(pConn->pgConn, pStmt->szServerStmtName))
         {
             while((pgResult = PQgetResult(pConn->pgConn)) != NULL)
             {
@@ -3472,9 +4136,13 @@ SQLRETURN libpqPrepareOnThreadWithoutStoringResults(RS_STMT_INFO *pStmt, char *p
         int asyncEnable = isAsyncEnable(pStmt);
         int sendStatus = 1;
 
+        // The server statement keeps this name until it is closed, even if
+        // SQLSetCursorName renames the cursor afterwards.
+        rs_strncpy(pStmt->szServerStmtName, pStmt->szCursorName, sizeof(pStmt->szServerStmtName));
+
         if(asyncEnable)
         {
-            sendStatus = pqSendPrepareAndDescribe(pConn->pgConn, pStmt->szCursorName, pszCmd, 0, NULL);
+            sendStatus = pqSendPrepareAndDescribe(pConn->pgConn, pStmt->szServerStmtName, pszCmd, 0, NULL);
 
             if(sendStatus)
             {
@@ -3486,7 +4154,7 @@ SQLRETURN libpqPrepareOnThreadWithoutStoringResults(RS_STMT_INFO *pStmt, char *p
         }
         else
         {
-            pgResult = pqPrepare(pConn->pgConn, pStmt->szCursorName, pszCmd, 0, NULL);
+            pgResult = pqPrepare(pConn->pgConn, pStmt->szServerStmtName, pszCmd, 0, NULL);
             pqRc = PQresultStatus(pgResult);
         }
 
@@ -5918,19 +6586,43 @@ static int isSingleStatement(const char *pszCmd)
 }
 
 /**
+ * @brief Skip leading whitespace, comments and opening parentheses.
+ *
+ * Lets "/ * hint * / SELECT ...", "-- note\nSELECT ..." and
+ * "(SELECT ...) UNION (SELECT ...)" be recognised as SELECT queries.
+ *
+ * @param s Start of the SQL text
+ * @return First character that is not whitespace, a comment or '('
+ */
+static const char *skipLeadingSqlNoise(const char *s)
+{
+    int inSingleQuote = 0;
+    int inDoubleQuote = 0;
+
+    for (;;) {
+        while (isSqlWhitespace(*s) || *s == '(') {
+            s++;
+        }
+        if ((s[0] == '-' && s[1] == '-') || (s[0] == '/' && s[1] == '*')) {
+            s = skipQuotedOrCommented(s, &inSingleQuote, &inDoubleQuote);
+            continue;
+        }
+        return s;
+    }
+}
+
+/**
  * @brief Determine if a query is eligible for portal-based batched fetch.
  *
  * Eligible queries must:
- * - Start with SELECT or WITH (case-insensitive, after leading whitespace only)
+ * - Start with SELECT or WITH (case-insensitive), after any leading
+ *   whitespace, comments and opening parentheses
  * - Not contain an unquoted INTO keyword before FROM (SELECT INTO exclusion)
  * - Not be a multi-statement query (no unquoted semicolons with trailing SQL)
  *
- * NOT eligible: DML, DDL, SHOW, SET, SELECT INTO, multi-statement batches,
- * empty input, or queries with leading comments (e.g., "/ * hint * / SELECT ...").
- *
- * Note: Leading comments before SELECT/WITH are NOT stripped — they cause the
- * function to return 0 (fall back to Simple Query). Comment-skipping is
- * only used internally when scanning for the INTO keyword and semicolons.
+ * NOT eligible: DML, DDL, SHOW, SET, SELECT INTO, multi-statement batches and
+ * empty input. These return no rows (or cannot be one extended-protocol
+ * statement), so batching them gains nothing.
  *
  * @param pszCmd  SQL query string to evaluate (NULL-safe)
  * @return 1 if eligible for portal fetch, 0 if not (falls back to Simple Query)
@@ -5944,15 +6636,13 @@ int isQueryEligibleForPortalFetch(const char *pszCmd)
         return 0;
     }
 
-    // Skip leading whitespace
-    cmd = pszCmd;
-    while (*cmd == ' ' || *cmd == '\t' || *cmd == '\n' || *cmd == '\r') {
-        cmd++;
-    }
+    // Skip leading whitespace, comments and opening parentheses
+    cmd = skipLeadingSqlNoise(pszCmd);
 
-    // Must start with SELECT or WITH (CTE) — case-insensitive
+    // Must start with SELECT or WITH (CTE) — case-insensitive. SELECT may be
+    // followed by anything that cannot continue an identifier ("select*from t").
     int isSelect = (_strnicmp(cmd, "select", 6) == 0
-        && (cmd[6] == ' ' || cmd[6] == '\t' || cmd[6] == '\n' || cmd[6] == '\r' || cmd[6] == '('));
+        && cmd[6] != '\0' && !isalnum((unsigned char)cmd[6]) && cmd[6] != '_' && cmd[6] != '$');
     int isWithCTE = (_strnicmp(cmd, "with", 4) == 0
         && isSqlWhitespace(cmd[4]));
 
@@ -5992,6 +6682,70 @@ int isQueryEligibleForPortalFetch(const char *pszCmd)
     return 1;
 }
 
+/**
+ * @brief Why one execution may not use the portal (batched fetch) path.
+ *
+ * The only place that decides which executions use the portal. Prepared and
+ * direct executions are both eligible, with or without bound parameters, as
+ * long as the call produces exactly one forward-only result:
+ *  - array binding runs the statement once per parameter set, producing one
+ *    result per set, which a single portal cannot represent;
+ *  - multi-row INSERT rewriting is never a SELECT;
+ *  - function/procedure calls keep OUT parameter and refcursor handling on
+ *    the Simple Query path;
+ *  - catalog queries post-process their whole result.
+ * Pure function so the rules can be unit tested without a connection. The
+ * reason goes to the driver log.
+ *
+ * @param iUseDeclareFetch  Connection UseDeclareFetch setting
+ * @param iFunctionCall     Statement is a CALL / {call} escape
+ * @param iCatalogQuery     Statement is a metadata (catalog) query
+ * @param iMultiInsert      INSERT rewritten to multi-row INSERT (> 0)
+ * @param iArrayBinding     More than one parameter set is bound
+ * @param iCursorType       SQL_ATTR_CURSOR_TYPE of the statement
+ * @param iSingleQuery      1 when the SQL text is one SELECT or WITH query
+ *                          (isQueryEligibleForPortalFetch; for SQLExecute,
+ *                          decided at SQLPrepare)
+ * @return NULL when the portal path may be used, otherwise a short reason.
+ *         Every exclusion returns its reason before the final return, so
+ *         NULL is reached only when no exclusion applies.
+ */
+const char *portalFetchIneligibleReason(int iUseDeclareFetch, int iFunctionCall,
+                                        int iCatalogQuery, int iMultiInsert,
+                                        int iArrayBinding, int iCursorType,
+                                        int iSingleQuery)
+{
+    if (!iUseDeclareFetch)
+    {
+        return "UseDeclareFetch is off";
+    }
+    if (iFunctionCall)
+    {
+        return "procedure or function call";
+    }
+    if (iCatalogQuery)
+    {
+        return "catalog query";
+    }
+    if (iMultiInsert)
+    {
+        return "multi-row INSERT";
+    }
+    if (iArrayBinding)
+    {
+        return "more than one parameter set is bound (array binding)";
+    }
+    if (iCursorType != SQL_CURSOR_FORWARD_ONLY)
+    {
+        return "cursor is not forward-only";
+    }
+    if (!iSingleQuery)
+    {
+        return "statement is not a single SELECT or WITH query";
+    }
+    return NULL;
+}
+
 /* --- Portal management helpers --- */
 
 static void makePortalName(char *buf, size_t bufSize, RS_STMT_INFO *pStmt)
@@ -5999,16 +6753,66 @@ static void makePortalName(char *buf, size_t bufSize, RS_STMT_INFO *pStmt)
     snprintf(buf, bufSize, "_rs_portal_%p", (void*)pStmt);
 }
 
-static void makeStmtName(char *buf, size_t bufSize, RS_STMT_INFO *pStmt)
+/**
+ * @brief Build the server statement name the portal path binds or creates.
+ *
+ * A prepared execution binds the application's statement, named when it was
+ * prepared (szServerStmtName). That name can be up to MAX_IDEN_LEN - 1 characters,
+ * so a name that does not fit is rejected instead of being cut short, which
+ * would make Bind refer to a statement that does not exist. A direct
+ * execution creates its own statement named after the statement handle.
+ *
+ * @param buf               Output buffer
+ * @param bufSize           Size of buf in bytes
+ * @param pszPreparedName   Server name of the prepared statement, or NULL for a
+ *                          direct execution
+ * @param pStmt             Statement handle, used to name a driver-owned statement
+ * @return 1 when the name fits in buf, otherwise 0 (buf is left empty)
+ */
+int makePortalStatementName(char *buf, size_t bufSize,
+                            const char *pszPreparedName, const void *pStmt)
 {
-    snprintf(buf, bufSize, "_rs_stmt_%p", (void*)pStmt);
+    int len;
+
+    if (!buf || bufSize == 0)
+    {
+        return 0;
+    }
+
+    if (pszPreparedName)
+    {
+        len = snprintf(buf, bufSize, "%s", pszPreparedName);
+    }
+    else
+    {
+        len = snprintf(buf, bufSize, "_rs_stmt_%p", pStmt);
+    }
+
+    if (len < 0 || (size_t)len >= bufSize)
+    {
+        buf[0] = '\0';
+        return 0;
+    }
+    return 1;
 }
 
+/**
+ * @brief Add the server or libpq error of a failed portal step to the
+ *        statement, and log it with the step, which the error text does not
+ *        name when the server sent it.
+ *
+ * @param pStmt    Statement whose portal step failed
+ * @param pConn    Its connection
+ * @param fallback Step that failed; also the error text when libpq has none
+ */
 static void addPortalError(RS_STMT_INFO *pStmt, RS_CONN_INFO *pConn, const char *fallback)
 {
     char *pError = libpqErrorMsg(pConn);
+    int iHasError = pError && *pError;
+    RS_LOG_ERROR("PORTAL", "%s: portal=_rs_portal_%p error=%s",
+                 fallback, (void *)pStmt, iHasError ? pError : "");
     addError(&pStmt->pErrorList, "HY000",
-             (pError && *pError) ? pError : (char*)fallback, 0, pConn);
+             iHasError ? pError : (char*)fallback, 0, pConn);
 }
 
 /**
@@ -6026,6 +6830,34 @@ static long portalFetchFail(RS_STMT_INFO *pStmt)
     pStmt->iPortalSuspended = 0;
     libpqPortalClose(pStmt, TRUE);
     return -1;
+}
+
+/**
+ * @brief Report a cursor that another thread closed while this fetch waited.
+ *
+ * SQLCancel, or the application's COMMIT or ROLLBACK, can close the cursor
+ * between two batches. Returning 0 would read as the end of the result, so
+ * the reason is reported the same way SQLFetch reports it for a cursor that
+ * was already closed: HY008 for a cancel, 24000 for an ended transaction.
+ * A cursor closed for no such reason has simply no more rows.
+ *
+ * @param pStmt Statement whose cursor is closed
+ * @return -1 with the error on the statement, or 0
+ */
+static long portalClosedDuringFetch(RS_STMT_INFO *pStmt)
+{
+    if (pStmt->iPortalCancelRequested) {
+        pStmt->iPortalCancelRequested = 0;
+        addError(&pStmt->pErrorList, "HY008", "Operation canceled", 0, NULL);
+        return -1;
+    }
+    if (pStmt->iPortalEndedByTransaction) {
+        pStmt->iPortalEndedByTransaction = 0;
+        addError(&pStmt->pErrorList, "24000",
+                 "Invalid cursor state: the transaction that held this UseDeclareFetch cursor ended", 0, NULL);
+        return -1;
+    }
+    return 0;
 }
 
 /**
@@ -6058,12 +6890,27 @@ static void drainPortalResults(PGconn *pgConn)
  *
  * Only called when UseDeclareFetch=1 and query passes eligibility check.
  *
+ * Two statement sources:
+ *  - Direct execution (pszCmd != NULL): Parse creates a driver-owned statement
+ *    "_rs_stmt_%p", which is closed together with the portal.
+ *  - Prepared execution (pszCmd == NULL): Bind uses the application's
+ *    statement created by SQLPrepare (pStmt->szServerStmtName). Parse is skipped
+ *    and the statement is never closed here, so later SQLExecute calls on the
+ *    same handle keep working.
+ *
  * @param pStmt         Statement info handle
- * @param pszCmd        SQL query string
+ * @param pszCmd        SQL query string, or NULL to bind the prepared statement
+ * @param nParams       Number of bound parameter values
+ * @param paramTypes    Parameter type OIDs for Parse (direct execution only); may be NULL
+ * @param paramValues   Text parameter values; a NULL entry sends SQL NULL
+ * @param paramFormats  Parameter format codes
  * @param iLockRequired Whether to acquire the connection semaphore
  * @return SQL_SUCCESS or SQL_ERROR
  */
-SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockRequired)
+SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd,
+                                 int nParams, const Oid *paramTypes,
+                                 const char *const *paramValues,
+                                 const int *paramFormats, int iLockRequired)
 {
     SQLRETURN rc = SQL_SUCCESS;
     RS_CONN_INFO *pConn = pStmt->phdbc;
@@ -6072,10 +6919,14 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
     ExecStatusType pqRc;
     int fetchSize;
     char portalName[RS_PORTAL_NAME_BUF_SIZE];
-    char stmtName[RS_PORTAL_NAME_BUF_SIZE];
+    char stmtName[RS_STMT_NAME_BUF_SIZE];
     int sendStatus;
     int needsBegin = 0;
-    int prepareSucceeded = 0;
+    int ownsStmt = (pszCmd != NULL);
+    // TRUE once a server-side portal may exist and must be closed on error.
+    int portalMayExist = 0;
+    // TRUE once the driver-owned statement exists and must be closed on error.
+    int ownedStmtCreated = 0;
 
     fetchSize = pConn->pConnectProps->iFetchSize;
     if (fetchSize <= 0) {
@@ -6087,14 +6938,23 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
     // same memory address, and only one portal is active per statement at a time
     // (single-threaded-per-pStmt contract enforced by hSemMultiStmt).
     makePortalName(portalName, sizeof(portalName), pStmt);
-    makeStmtName(stmtName, sizeof(stmtName), pStmt);
+    if (!makePortalStatementName(stmtName, sizeof(stmtName),
+                                 ownsStmt ? NULL : pStmt->szServerStmtName, pStmt)) {
+        // Cannot happen through the ODBC API today: szServerStmtName and stmtName are
+        // both MAX_IDEN_LEN. Kept so a future size change fails instead of
+        // binding a shortened name. Nothing has been sent and the lock is not
+        // taken yet, so return directly.
+        addError(&pStmt->pErrorList, "HY000",
+                 "Prepared statement name is too long for portal execution", 0, NULL);
+        return SQL_ERROR;
+    }
 
-    RS_LOG_DEBUG("PORTAL", "Executing with portal: stmt=%s portal=%s fetchSize=%d",
-                 stmtName, portalName, fetchSize);
+    RS_LOG_DEBUG("PORTAL", "Executing with portal: stmt=%s portal=%s fetchSize=%d params=%d prepared=%d",
+                 stmtName, portalName, fetchSize, nParams, !ownsStmt);
 
     // NOTE: closing other portals on this connection is handled by the
-    // caller (libpqExecuteDirectOrPreparedOnThread, line ~928) BEFORE
-    // it acquires hSemMultiStmt.  We must NOT do it here because our
+    // caller (libpqExecuteDirectOrPreparedOnThread, prepareOtherPortalsForExecution)
+    // while it holds hSemMultiStmt.  We must NOT do it here because our
     // only caller passes iLockRequired=FALSE (lock already held), and
     // libpqPortalClose(TRUE) would deadlock trying to re-acquire it.
 
@@ -6124,20 +6984,27 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
         needsBegin = 1;
     }
 
-    // Step 2: Parse - create a named prepared statement (synchronous)
-    pgResult = PQprepare(pgConn, stmtName, pszCmd, 0, NULL);
-    if (PQresultStatus(pgResult) != PGRES_COMMAND_OK) {
-        addPortalError(pStmt, pConn, "Parse failed for portal execution");
+    // Step 2: Parse - create a named prepared statement (synchronous).
+    // Skipped for SQLExecute: SQLPrepare already created szServerStmtName.
+    if (ownsStmt) {
+        pgResult = PQprepare(pgConn, stmtName, pszCmd, nParams, paramTypes);
+        if (PQresultStatus(pgResult) != PGRES_COMMAND_OK) {
+            addPortalError(pStmt, pConn, "Parse failed for portal execution");
+            PQclear(pgResult);
+            rc = SQL_ERROR;
+            goto error;
+        }
         PQclear(pgResult);
-        rc = SQL_ERROR;
-        goto error;
+        pgResult = NULL;
+        ownedStmtCreated = 1;
     }
-    PQclear(pgResult);
-    pgResult = NULL;
-    prepareSucceeded = 1;
 
-    // Step 3: Bind (constructs Bind message in output buffer, no flush)
-    sendStatus = PQsendBindPortal(pgConn, stmtName, portalName, 0, NULL, NULL, NULL, 0);
+    // Step 3: Bind (constructs Bind message in output buffer, no flush).
+    // Parameter values are copied into the message, so the caller may free
+    // its buffers as soon as this returns.
+    portalMayExist = 1;
+    sendStatus = PQsendBindPortal(pgConn, stmtName, portalName, nParams,
+                                  paramValues, NULL, paramFormats, RS_TEXT_FORMAT);
     if (!sendStatus) {
         addPortalError(pStmt, pConn, "Bind portal failed");
         rc = SQL_ERROR;
@@ -6188,6 +7055,9 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
     // same lazy BEGIN without auto-COMMIT under autocommit OFF.
     // Error path ROLLBACKs because the query failed (unusable transaction).
     pStmt->iPortalNeedsCommit = (pConn->pConnAttr->iAutoCommit != SQL_AUTOCOMMIT_OFF) ? needsBegin : 0;
+    pStmt->iPortalOwnsStmt = ownsStmt;
+    pStmt->iPortalCancelRequested = 0;
+    pStmt->iPortalEndedByTransaction = 0;
 
     // Normalize result status: downstream code expects PGRES_TUPLES_OK for valid row data.
     // We've already captured the suspended state in iPortalSuspended above.
@@ -6195,7 +7065,7 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
     // so it treats this result as valid tuples regardless of the internal status field.
 
     RS_LOG_DEBUG("PORTAL", "First batch: %d rows, suspended=%d, needsCommit=%d",
-                 PQntuples(pgResult), pStmt->iPortalSuspended, needsBegin);
+                 PQntuples(pgResult), (int)pStmt->iPortalSuspended, needsBegin);
 
     // Store result using the existing result infrastructure
     {
@@ -6207,7 +7077,21 @@ SQLRETURN libpqExecuteWithPortal(RS_STMT_INFO *pStmt, char *pszCmd, int iLockReq
         goto error;
     }
 
+    // SQLRowCount reports -1 for this result even after the portal closes:
+    // only the current batch is in memory, never the whole result.
+    if (pStmt->pResultHead) {
+        pStmt->pResultHead->iFromPortal = 1;
+    }
+
     pStmt->iStatus = RS_EXECUTE_STMT;
+
+    // The whole result fit in the first batch: nothing will resume the
+    // portal, so close it (and commit the driver's transaction) now. The rows
+    // stay in memory. Leaving it open would keep the session in a transaction
+    // that SQLEndTran treats as the driver's and does not end.
+    if (!pStmt->iPortalSuspended) {
+        libpqPortalClose(pStmt, FALSE);  // FALSE: the lock is held here
+    }
 
     if (iLockRequired) {
         rsUnlockSem(pConn->hSemMultiStmt);
@@ -6219,14 +7103,16 @@ error:
     // Drain any pending responses so the connection is back in IDLE state
     drainPortalResults(pgConn);
 
-    // Close the portal and deallocate the prepared statement, but only if
-    // Parse succeeded (i.e. there's actually something server-side to clean up).
-    if (prepareSucceeded) {
+    // Close the portal if Bind was attempted, and deallocate the statement
+    // only when this function created it. The application's prepared
+    // statement must survive so the next SQLExecute can reuse it.
+    if (portalMayExist) {
         int closeStatus = PQsendClosePortal(pgConn, portalName);
         if (closeStatus) {
             drainPortalResults(pgConn);
         }
-
+    }
+    if (ownedStmtCreated) {
         int closeStmtStatus = PQsendCloseStatement(pgConn, stmtName);
         if (closeStmtStatus) {
             drainPortalResults(pgConn);
@@ -6244,6 +7130,7 @@ error:
     pStmt->iPortalActive = 0;
     pStmt->iPortalSuspended = 0;
     pStmt->iPortalNeedsCommit = 0;
+    pStmt->iPortalOwnsStmt = 0;
 
     if (iLockRequired) {
         rsUnlockSem(pConn->hSemMultiStmt);
@@ -6273,6 +7160,7 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
     char portalName[RS_PORTAL_NAME_BUF_SIZE];
     long ntuples;
     int iRetry;
+    int iSuspended = 0;
 
     if (!pStmt->iPortalActive || !pStmt->iPortalSuspended) {
         return 0;
@@ -6294,6 +7182,14 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
     {
         rsLockSem(pConn->hSemMultiStmt);
 
+        // Another thread may have closed the cursor while this one waited for
+        // the lock. Resuming a portal that is gone fails on the server and
+        // aborts the application's transaction.
+        if (!pStmt->iPortalActive || !pStmt->iPortalSuspended) {
+            rsUnlockSem(pConn->hSemMultiStmt);
+            return portalClosedDuringFetch(pStmt);
+        }
+
         // Validate before sending so a missing prior result cannot leave an
         // unread Execute response on the connection. The actual preparation
         // must happen after the send: PQsendQueryStart clears conn->result.
@@ -6305,10 +7201,57 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
             return portalFetchFail(pStmt);
         }
 
+        // Safety net: the application's transaction ended (other statements
+        // are refused while this cursor has rows left, so nothing in the
+        // driver ends it), and this cursor with it. Fail here instead of
+        // asking the server for a cursor that no longer exists, which would
+        // abort the next transaction.
+        if (!pStmt->iPortalNeedsCommit && libpqIsTransactionIdle(pConn)) {
+            RS_LOG_ERROR("PORTAL", "No transaction is open, the cursor ended with it: portal=_rs_portal_%p",
+                         (void *)pStmt);
+            endApplicationTransactionPortals(pConn);
+            pStmt->iPortalEndedByTransaction = 0;
+            addError(&pStmt->pErrorList, "24000",
+                     "Invalid cursor state: the transaction that held this UseDeclareFetch cursor ended", 0, NULL);
+            rsUnlockSem(pConn->hSemMultiStmt);
+            return -1;
+        }
+
+        // Safety net: the server aborted the application's transaction,
+        // which also ended this cursor. Report it without asking the server,
+        // which would only answer "current transaction is aborted". The
+        // portal is closed as usual when the application closes the cursor
+        // or ends the transaction.
+        if (!pStmt->iPortalNeedsCommit && libpqIsTransactionAborted(pConn)) {
+            RS_LOG_ERROR("PORTAL", "Transaction is aborted, the cursor ended with it: portal=_rs_portal_%p",
+                         (void *)pStmt);
+            addError(&pStmt->pErrorList, "24000",
+                     "Invalid cursor state: the transaction that held this UseDeclareFetch cursor was aborted", 0, NULL);
+            rsUnlockSem(pConn->hSemMultiStmt);
+            return -1;
+        }
+
+        // No query is sent before the batch, not even SET statement_timeout:
+        // Redshift does not answer a simple query while this portal is
+        // suspended. The timeout set at execution applies to every batch, and
+        // no other statement can change it in between (they are refused while
+        // this cursor has rows left, prepareOtherPortalsForExecution).
+
+        // Marked before the cancel check, so SQLCancel on another thread can
+        // cancel this read on the server (libpqCancelPortal).
+        pStmt->iPortalFetchInFlight = 1;
+        if (pStmt->iPortalCancelRequested) {
+            pStmt->iPortalFetchInFlight = 0;
+            addError(&pStmt->pErrorList, "HY008", "Operation canceled", 0, NULL);
+            rsUnlockSem(pConn->hSemMultiStmt);
+            return portalFetchFail(pStmt);
+        }
+
         // Resume skips Describe because the server rejects Describe while a
         // portal is suspended; its normal send path still requires IDLE.
         sendStatus = PQsendExecutePortalResume(pgConn, portalName, fetchSize);
         if (!sendStatus) {
+            pStmt->iPortalFetchInFlight = 0;
             addPortalError(pStmt, pConn, "Execute portal failed on re-fetch");
             rsUnlockSem(pConn->hSemMultiStmt);
             return portalFetchFail(pStmt);
@@ -6324,6 +7267,7 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
         // Consume trailing NULL
         drainPortalResults(pgConn);
 
+        pStmt->iPortalFetchInFlight = 0;
         rsUnlockSem(pConn->hSemMultiStmt);
 
         if (!pgResult) {
@@ -6333,13 +7277,25 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
 
         pqRc = PQresultStatus(pgResult);
         if (pqRc != PGRES_TUPLES_OK && pqRc != PGRES_PORTAL_SUSPENDED) {
-            addPortalError(pStmt, pConn, "FETCH failed");
+            const char *pszSqlState = PQresultErrorField(pgResult, PG_DIAG_SQLSTATE);
+
+            if (pStmt->iPortalCancelRequested && pszSqlState
+                && strncmp(pszSqlState, "57014", SQL_SQLSTATE_SIZE) == 0) {
+                // SQLCancel stopped this batch on the server (57014). Report
+                // the ODBC SQLSTATE for a canceled function, as
+                // RS_SQLExecDirect does. Any other failure keeps its own error.
+                addError(&pStmt->pErrorList, "HY008", "Operation canceled", 0, NULL);
+            } else {
+                addPortalError(pStmt, pConn, "FETCH failed");
+            }
             PQclear(pgResult);
             return portalFetchFail(pStmt);
         }
 
         ntuples = PQntuples(pgResult);
-        pStmt->iPortalSuspended = (pqRc == PGRES_PORTAL_SUSPENDED) ? 1 : 0;
+        // Stored on the statement only under the lock, below, after the
+        // check that the portal is still open.
+        iSuspended = (pqRc == PGRES_PORTAL_SUSPENDED) ? 1 : 0;
 
         if (ntuples > 0 || pqRc == PGRES_TUPLES_OK) {
             break;
@@ -6362,31 +7318,62 @@ long libpqPortalFetchNextBatch(RS_STMT_INFO *pStmt)
     // but the only downstream PQresultStatus check (rsutil.c:13736) is guarded
     // by isStreamingCursorMode which is mutually exclusive with portal fetch.
 
-    RS_LOG_DEBUG("PORTAL", "Next batch: %ld rows, suspended=%d", ntuples, pStmt->iPortalSuspended);
+    RS_LOG_DEBUG("PORTAL", "Next batch: %ld rows, suspended=%d", ntuples, iSuspended);
 
     if (ntuples == 0) {
         PQclear(pgResult);
+        // The portal is exhausted: close it and its transaction. The close
+        // reads iPortalSuspended (no Close('P') for a completed portal
+        // under autocommit on) and checks iPortalActive under the lock.
+        pStmt->iPortalSuspended = iSuspended;
+        libpqPortalClose(pStmt, TRUE);
         return 0;
     }
 
-    // Replace the current PGresult in the result chain
+    // Replace the current PGresult in the result chain, under the lock: a
+    // close on another thread (SQLCancel of an ODBC 2.x application) frees
+    // the results after it has closed the portal under the same lock.
+    rsLockSem(pConn->hSemMultiStmt);
+    if (!pStmt->iPortalActive) {
+        rsUnlockSem(pConn->hSemMultiStmt);
+        PQclear(pgResult);
+        return portalClosedDuringFetch(pStmt);
+    }
     if (pStmt->pResultHead && pStmt->pResultHead->pgResult) {
         PQclear(pStmt->pResultHead->pgResult);
         pStmt->pResultHead->pgResult = pgResult;
         pStmt->pResultHead->iNumberOfRowsInMem = (int)ntuples;
+        pStmt->iPortalSuspended = iSuspended;
+        rsUnlockSem(pConn->hSemMultiStmt);
     } else {
+        rsUnlockSem(pConn->hSemMultiStmt);
         PQclear(pgResult);
         return portalFetchFail(pStmt);
+    }
+
+    // This was the last batch: close the portal and its transaction now. The
+    // rows of the batch stay in memory for the application to read.
+    if (!pStmt->iPortalSuspended) {
+        libpqPortalClose(pStmt, TRUE);
     }
 
     return ntuples;
 }
 
 /**
- * @brief Close an open portal and deallocate the prepared statement.
+ * @brief Close an open portal.
  *
- * Sends Close Portal + DEALLOCATE + COMMIT (if we started the transaction).
- * Called from SQLFreeStmt(SQL_CLOSE) / SQLCloseCursor.
+ * Sends Close('P') for the portal, Close('S') for the server statement only
+ * when the driver created it (iPortalOwnsStmt; the application's SQLPrepare
+ * statement is kept), and COMMIT when the driver started the transaction
+ * under autocommit (iPortalNeedsCommit). Close('P') is skipped when that
+ * COMMIT follows and the portal has already returned its last row: the
+ * COMMIT ends the portal. Called on cursor close
+ * (SQLFreeStmt(SQL_CLOSE) / SQLCloseCursor), re-execution, SQL_DROP, when
+ * SQLFetch reaches SQL_ATTR_MAX_ROWS, on SQLMoreResults, on a failed batch
+ * fetch (including one stopped by SQLCancel), as soon as the last batch has
+ * arrived, and before another statement runs once this cursor is fully read
+ * (prepareOtherPortalsForExecution).
  *
  * @param pStmt         Statement info handle with active portal
  * @param iLockRequired Whether to acquire the connection semaphore
@@ -6396,8 +7383,10 @@ void libpqPortalClose(RS_STMT_INFO *pStmt, int iLockRequired)
     RS_CONN_INFO *pConn;
     PGconn *pgConn;
     char portalName[RS_PORTAL_NAME_BUF_SIZE];
-    char stmtName[RS_PORTAL_NAME_BUF_SIZE];
+    char stmtName[RS_STMT_NAME_BUF_SIZE];
     int sendStatus;
+    int iCommits;
+    int iSkipClosePortal;
     PGresult *pgResult;
 
     if (!pStmt || !pStmt->iPortalActive) {
@@ -6409,41 +7398,66 @@ void libpqPortalClose(RS_STMT_INFO *pStmt, int iLockRequired)
         return;
     }
 
+    // Check and clear the portal state while holding the lock, so a thread
+    // that gets the lock after this close (for example SQLCancel) sees the
+    // portal closed instead of closing it a second time.
+    if (iLockRequired) {
+        rsLockSem(pConn->hSemMultiStmt);
+    }
+    if (!pStmt->iPortalActive) {
+        // Another thread closed it while this one waited for the lock.
+        goto unlock;
+    }
+
     pgConn = pConn->pgConn;
     if (!pgConn || PQstatus(pgConn) != CONNECTION_OK) {
         goto cleanup_state;
     }
 
     makePortalName(portalName, sizeof(portalName), pStmt);
-    makeStmtName(stmtName, sizeof(stmtName), pStmt);
+    // The statement the portal is bound to: the driver's own, or the
+    // application's SQLPrepare statement (szServerStmtName).
+    makePortalStatementName(stmtName, sizeof(stmtName),
+                            pStmt->iPortalOwnsStmt ? NULL : pStmt->szServerStmtName, pStmt);
 
-    RS_LOG_DEBUG("PORTAL", "Closing portal=%s stmt=%s needsCommit=%d",
-                 portalName, stmtName, pStmt->iPortalNeedsCommit);
+    // When the driver commits its own transaction below (autocommit on) and
+    // the portal has returned its last row, the COMMIT ends the portal, so a
+    // separate Close('P') would only cost a round trip. A suspended portal
+    // (rows left on the server) is closed first: Redshift does not answer a
+    // COMMIT while such a portal is open. In the application's transaction
+    // (autocommit off) nothing is committed here, so the portal is closed.
+    iCommits = pStmt->iPortalNeedsCommit && !libpqIsTransactionIdle(pConn);
+    iSkipClosePortal = iCommits && !pStmt->iPortalSuspended;
 
-    if (iLockRequired) {
-        rsLockSem(pConn->hSemMultiStmt);
+    RS_LOG_DEBUG("PORTAL", "Closing portal=%s stmt=%s needsCommit=%d ownsStmt=%d suspended=%d skipClosePortal=%d",
+                 portalName, stmtName, (int) pStmt->iPortalNeedsCommit,
+                 pStmt->iPortalOwnsStmt, (int) pStmt->iPortalSuspended, iSkipClosePortal);
+
+    if (!iSkipClosePortal) {
+        sendStatus = PQsendClosePortal(pgConn, portalName);
+        if (sendStatus) {
+            drainPortalResults(pgConn);
+        } else {
+            RS_LOG_ERROR("PORTAL", "Failed to send Close Portal for portal=%s: %s",
+                         portalName, libpqErrorMsg(pConn));
+        }
     }
 
-    // Close the portal
-    sendStatus = PQsendClosePortal(pgConn, portalName);
-    if (sendStatus) {
-        drainPortalResults(pgConn);
-    } else {
-        RS_LOG_ERROR("PORTAL", "Failed to send Close Portal for portal=%s: %s",
-                     portalName, libpqErrorMsg(pConn));
+    // Deallocate the driver-owned statement using protocol Close('S').
+    // A portal bound to the application's SQLPrepare statement leaves that
+    // statement in place; it is released by re-prepare or SQL_DROP.
+    if (pStmt->iPortalOwnsStmt) {
+        sendStatus = PQsendCloseStatement(pgConn, stmtName);
+        if (sendStatus) {
+            drainPortalResults(pgConn);
+        } else {
+            RS_LOG_ERROR("PORTAL", "Failed to send Close Statement for stmt=%s: %s",
+                         stmtName, libpqErrorMsg(pConn));
+        }
     }
 
-    // Deallocate the prepared statement using protocol Close('S') message
-    sendStatus = PQsendCloseStatement(pgConn, stmtName);
-    if (sendStatus) {
-        drainPortalResults(pgConn);
-    } else {
-        RS_LOG_ERROR("PORTAL", "Failed to send Close Statement for stmt=%s: %s",
-                     stmtName, libpqErrorMsg(pConn));
-    }
-
-    // COMMIT if we started a transaction for this portal
-    if (pStmt->iPortalNeedsCommit && !libpqIsTransactionIdle(pConn)) {
+    // COMMIT if we started a transaction for this portal; it also ends the portal.
+    if (iCommits) {
         pgResult = PQexec(pgConn, "COMMIT");
         if (pgResult) {
             if (PQresultStatus(pgResult) != PGRES_COMMAND_OK) {
@@ -6452,14 +7466,27 @@ void libpqPortalClose(RS_STMT_INFO *pStmt, int iLockRequired)
             }
             PQclear(pgResult);
         }
-    }
-
-    if (iLockRequired) {
-        rsUnlockSem(pConn->hSemMultiStmt);
+        // The COMMIT can fail and leave the driver's transaction open, for
+        // example when a cancel request SQLCancel sent for a batch arrives
+        // after that batch and cancels the COMMIT. End it, or every later
+        // statement on the connection fails with 25P02.
+        if (!libpqIsTransactionIdle(pConn)) {
+            RS_LOG_DEBUG("PORTAL", "Rolling back the cursor transaction of portal=%s after a failed COMMIT",
+                         portalName);
+            pgResult = PQexec(pgConn, "ROLLBACK");
+            PQclear(pgResult);
+        }
     }
 
 cleanup_state:
     pStmt->iPortalActive = 0;
     pStmt->iPortalSuspended = 0;
     pStmt->iPortalNeedsCommit = 0;
+    pStmt->iPortalOwnsStmt = 0;
+    pStmt->iPortalCancelRequested = 0;
+
+unlock:
+    if (iLockRequired) {
+        rsUnlockSem(pConn->hSemMultiStmt);
+    }
 }
