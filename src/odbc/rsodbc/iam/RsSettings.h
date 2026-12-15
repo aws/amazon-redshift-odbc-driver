@@ -13,6 +13,14 @@ struct RsSettings
     rs_string  m_database;
     rs_string  m_sslMode;
 	bool       m_disableCache;
+    bool       m_enablePersistentCache; /* Explicit persistent-cache opt-in. */
+    /*
+     * The raw DisableCache value on the native IdC route, where m_disableCache
+     * stays false so legacy process caching is unchanged. It only suppresses
+     * persistent reuse. The IAM route leaves it false and uses
+     * m_disableCache instead.
+     */
+    bool       m_disablePersistentCache;
 
     rs_string  m_proxyHost;
 	int		   m_proxyPort;
@@ -154,6 +162,8 @@ struct RsSettings
         m_accessDuration(0),
         m_iamAuth(false),
 		m_disableCache(false),
+        m_enablePersistentCache(false),
+        m_disablePersistentCache(false),
         m_forceLowercase(false),
         m_userAutoCreate(false),
         m_sslInsecure(false),

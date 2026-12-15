@@ -514,6 +514,34 @@ namespace IamSupport
         /// @param in_host     Host of the IAMConfiguration
         void SetHost(const rs_string& in_host);
 
+        /// @brief Returns the database used by the credential request.
+        rs_string GetDatabase() const;
+
+        /// @brief Sets the database used by the credential request.
+        /// @param in_database Database name.
+        void SetDatabase(const rs_string& in_database);
+
+        /// @brief Returns whether persistent caching was explicitly enabled.
+        bool GetEnablePersistentCache() const;
+
+        /// @brief Sets the explicit persistent-cache opt-in.
+        /// @param in_enabled True to request persistent caching.
+        void SetEnablePersistentCache(bool in_enabled);
+
+        /// @brief Returns whether all authentication caches were disabled.
+        bool GetDisableCache() const;
+
+        /// @brief Sets the existing DisableCache override.
+        /// @param in_disabled True to disable all authentication caches.
+        void SetDisableCache(bool in_disabled);
+
+        /// @brief Returns whether Redshift group federation was requested.
+        bool GetGroupFederation() const;
+
+        /// @brief Sets Redshift group-federation behavior.
+        /// @param in_enabled True to request group federation.
+        void SetGroupFederation(bool in_enabled);
+
         /// @brief Returns the ClusterId of the IAMConfiguration
         ///
         /// @return ClusterId of the IAMConfiguration
@@ -571,6 +599,12 @@ namespace IamSupport
 
         /* Host for cluster/workgroup resolution */
         rs_string m_host;
+        rs_string m_database;
+
+        /* BrowserSAML persistence is opt-in and DisableCache wins. */
+        bool m_enablePersistentCache = false;
+        bool m_disableCache = false;
+        bool m_groupFederation = false;
 
         /* Cluster identifier for provisioned clusters */
         rs_string m_clusterId;

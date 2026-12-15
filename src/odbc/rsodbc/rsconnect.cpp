@@ -2852,7 +2852,13 @@ int RS_CONN_INFO::readAuthProfile(int append)
 				pConn->pConnectProps->pHttpsProps);
 			if (pAuthProfileConnStr && *pAuthProfileConnStr != '\0')
 			{
+				const bool callerEnablePersistentCache =
+					pIamProps->isEnablePersistentCache;
+
 				pConn->parseAuthProfileConnectString(pAuthProfileConnStr, append);
+				// A fetched profile cannot grant or revoke persistence consent.
+				pIamProps->isEnablePersistentCache =
+					callerEnablePersistentCache;
 			}
 
 			if (pAuthProfileConnStr)
@@ -3356,6 +3362,8 @@ int RS_CONN_INFO::parseConnectString(char *szConnStrIn, size_t cbConnStrIn, int 
           pIamProps->isGroupFederation = convertToBoolVal(pval);
         } else if (_stricmp(pname, RS_DISABLE_CACHE) == 0) {
           pIamProps->isDisableCache = convertToBoolVal(pval);
+        } else if (_stricmp(pname, RS_ENABLE_PERSISTENT_CACHE) == 0) {
+          pIamProps->isEnablePersistentCache = convertToBoolVal(pval);
         } else if (_stricmp(pname, RS_IDP_PORT) == 0) {
           sscanf(pval, "%d", &(pIamProps->iIdpPort));
         } else if (_stricmp(pname, RS_LISTEN_PORT) == 0) {
@@ -3509,6 +3517,13 @@ void RS_CONN_INFO::resetConnectProps()
                    sizeof(pConnectProps->szOrigUser));
     rs_secure_zero(pConnectProps->szOrigPassword,
                    sizeof(pConnectProps->szOrigPassword));
+    // Clear only this flag: a reused DSN-less handle must not inherit
+    // permission to write credentials when its next connection string omits
+    // the option. Existing IAM fields retain their legacy handle-reuse
+    // behavior outside this feature.
+    if (pConnectProps->pIamProps != NULL) {
+        pConnectProps->pIamProps->isEnablePersistentCache = false;
+    }
 
     if(pConnectProps->pConnectStr)
     {
@@ -4484,6 +4499,7 @@ void RS_CONN_INFO::readIamConnectPropsFromRegistry()
         RS_SQLGetPrivateProfileString(pConnectProps->szDSN, RS_IDC_CLIENT_DISPLAY_NAME, "", pIamProps->szIdcClientDisplayName, MAX_IAM_BUF_VAL, ODBC_INI);
 
 		RS_CONN_INFO::readBoolValFromDsn(pConnectProps->szDSN, RS_DISABLE_CACHE, &(pIamProps->isDisableCache));
+		RS_CONN_INFO::readBoolValFromDsn(pConnectProps->szDSN, RS_ENABLE_PERSISTENT_CACHE, &(pIamProps->isEnablePersistentCache));
 
         if(_stricmp(pIamProps->szPluginName,IAM_PLUGIN_JWT) == 0 || _stricmp(pIamProps->szPluginName, JWT_IAM_AUTH_PLUGIN) == 0)
         {
@@ -4548,6 +4564,7 @@ void RS_CONN_INFO::readIamConnectPropsFromRegistry()
             "IdpResponseTimeout=%ld, IAMDuration=%ld, "
             "LoginUrl=%s, ListenPort=%ld, Duration=%ld, "
             "SslInsecure=%s, GroupFederation=%s, DisableCache=%s, "
+            "EnablePersistentCache=%s, "
             "PreferredRole=%s, RoleArn=%s, RoleSessionName=%s, "
             "LoginToRp=%s, PartnerSpid=%s, AppId=%s, AppName=%s, "
             "StsConnectionTimeout=%d, IdcRegion=%s, IdcClientDisplayName=%s",
@@ -4575,6 +4592,7 @@ void RS_CONN_INFO::readIamConnectPropsFromRegistry()
             pIamProps->isSslInsecure ? "true" : "false",
             pIamProps->isGroupFederation ? "true" : "false",
             pIamProps->isDisableCache ? "true" : "false",
+            pIamProps->isEnablePersistentCache ? "true" : "false",
             pIamProps->szPreferredRole[0] ? pIamProps->szPreferredRole : "(empty)",
             pIamProps->szRoleArn[0] ? pIamProps->szRoleArn : "(empty)",
             pIamProps->szRoleSessionName[0] ? pIamProps->szRoleSessionName : "(empty)",

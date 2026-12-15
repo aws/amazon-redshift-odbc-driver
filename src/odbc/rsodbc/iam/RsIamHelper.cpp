@@ -318,6 +318,8 @@ void RsIamHelper::SetIamSettings(
     settings = RsSettings();
 
     settings.m_iamAuth = isIAMAuth;
+    // Reset the BrowserIdc-only persistence override before route dispatch.
+    settings.m_disablePersistentCache = false;
     SetCommonFederatedAuthSettings(pIamProps, settings);
 
     if(settings.m_iamAuth == true) {
@@ -481,7 +483,6 @@ void RsIamHelper::SetIamSettings(
         settings.m_preferredRole = IAMUtils::convertStringToWstring(temp);
 
         settings.m_useInstanceProfile = pIamProps->isInstanceProfile;
-        settings.m_authProfile = pIamProps->szAuthProfile;
         settings.m_disableCache = pIamProps->isDisableCache;
         settings.m_stsConnectionTimeout = pIamProps->iStsConnectionTimeout;
 
@@ -500,6 +501,7 @@ void RsIamHelper::SetIamSettings(
         settings.m_listen_port = pIamProps->lListenPort;
         settings.m_idp_response_timeout = pIamProps->lIdpResponseTimeout;
         settings.m_idcClientDisplayName = pIamProps->szIdcClientDisplayName;
+        settings.m_disablePersistentCache = pIamProps->isDisableCache;
 
         if (pIamProps->szPluginName[0] != '\0' && (_stricmp(pIamProps->szPluginName, PLUGIN_IDP_TOKEN_AUTH) == 0)) {
             // Explicitly disable caching for idc programmatic plugin. This is set false by default in RsSettings.h
@@ -549,6 +551,10 @@ void RsIamHelper::SetCommonFederatedAuthSettings(RS_IAM_CONN_PROPS_INFO *pIamPro
 
     settings.m_sslInsecure = pIamProps->isSslInsecure;
     settings.m_authType = pIamProps->szAuthType;
+
+    /* Both routes carry the same persistent-cache consent and profile. */
+    settings.m_authProfile = pIamProps->szAuthProfile;
+    settings.m_enablePersistentCache = pIamProps->isEnablePersistentCache;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -684,6 +690,7 @@ rs_string RsIamHelper::printRsSettings(const RsSettings &in_settings) {
     STRINGIFY_MEMBER(stream, in_settings, m_stsConnectionTimeout);
     STRINGIFY_MEMBER(stream, in_settings, m_idpAuthToken);
     STRINGIFY_MEMBER(stream, in_settings, m_idpAuthTokenType);
+    STRINGIFY_MEMBER(stream, in_settings, m_disablePersistentCache);
     STRINGIFY_MEMBER(stream, in_settings, m_iamAuth);
     STRINGIFY_MEMBER(stream, in_settings, m_forceLowercase);
     STRINGIFY_MEMBER(stream, in_settings, m_userAutoCreate);

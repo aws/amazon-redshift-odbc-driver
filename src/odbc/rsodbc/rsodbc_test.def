@@ -492,3 +492,6 @@ EXPORTS
 	; === TLS policy test exports (tls_policy_test.cpp) ===
 	; getDriverPath(): C linkage, undecorated. rsfake::BuiltInRootExtension uses it to find the built-in root.crt.
 	getDriverPath
+
+	; BrowserSAML persistent-cache test probe (test DLL only)
+	RS_BrowserSamlCacheTestProbe

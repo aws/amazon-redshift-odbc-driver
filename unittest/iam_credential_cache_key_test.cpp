@@ -262,6 +262,8 @@ TEST(IAM_CACHE_KEY_TEST_SUITE, every_credential_determining_parameter_changes_th
     add("m_idcRegion", [](RsSettings &s) { s.m_idcRegion = "ap-south-1"; });
     add("m_idcClientDisplayName", [](RsSettings &s) { s.m_idcClientDisplayName = "Other application"; });
     add("m_disableCache", [](RsSettings &s) { s.m_disableCache = true; });
+    add("m_enablePersistentCache", [](RsSettings &s) { s.m_enablePersistentCache = true; });
+    add("m_disablePersistentCache", [](RsSettings &s) { s.m_disablePersistentCache = true; });
 
     const RsSettings baseline = MakeBrowserIdcSettings();
     const rs_string baselineKey = BuildCredentialCacheKey(baseline);

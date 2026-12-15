@@ -691,6 +691,46 @@ void IAMConfiguration::SetHost(const rs_string& in_host)
     m_host = in_host;
 }
 
+rs_string IAMConfiguration::GetDatabase() const
+{
+    return m_database;
+}
+
+void IAMConfiguration::SetDatabase(const rs_string& in_database)
+{
+    m_database = in_database;
+}
+
+bool IAMConfiguration::GetEnablePersistentCache() const
+{
+    return m_enablePersistentCache;
+}
+
+void IAMConfiguration::SetEnablePersistentCache(bool in_enabled)
+{
+    m_enablePersistentCache = in_enabled;
+}
+
+bool IAMConfiguration::GetDisableCache() const
+{
+    return m_disableCache;
+}
+
+void IAMConfiguration::SetDisableCache(bool in_disabled)
+{
+    m_disableCache = in_disabled;
+}
+
+bool IAMConfiguration::GetGroupFederation() const
+{
+    return m_groupFederation;
+}
+
+void IAMConfiguration::SetGroupFederation(bool in_enabled)
+{
+    m_groupFederation = in_enabled;
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 rs_string IAMConfiguration::GetClusterId() const
 {

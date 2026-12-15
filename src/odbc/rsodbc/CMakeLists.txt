@@ -8,6 +8,7 @@ set(IAM_DIR ${RSODBC_SRC_DIR}/iam)
 set(IAM_CORE_DIR ${RSODBC_SRC_DIR}/iam/core)
 set(IAM_PLUGINS_DIR ${RSODBC_SRC_DIR}/iam/plugins)
 set(IAM_HTTP_DIR ${RSODBC_SRC_DIR}/iam/http)
+set(IAM_CACHE_DIR ${RSODBC_SRC_DIR}/iam/cache)
 file(GLOB C_SOURCES ${RSODBC_SRC_DIR}/*.c)
 file(GLOB SOURCES 
         ${RSODBC_SRC_DIR}/*.c
@@ -16,6 +17,7 @@ file(GLOB SOURCES
         ${IAM_CORE_DIR}/*.cpp
         ${IAM_HTTP_DIR}/*.cpp
         ${IAM_PLUGINS_DIR}/*.cpp
+        ${IAM_CACHE_DIR}/*.cpp
         ${RSLOG_SRC_DIR}/*.cpp
         rsodbc.rc
 )
@@ -32,6 +34,7 @@ function(basic_settings TARGET_NAME)
         ${IAM_CORE_DIR} 
         ${IAM_PLUGINS_DIR} 
         ${IAM_HTTP_DIR} 
+        ${IAM_CACHE_DIR}
         ${PGCLIENT_SRC_INCLUDE_DIR} 
         ${PGCLIENT_SRC_IFACE_LIBPQ_DIR}
         ${CMAKE_INCLUDE_PATH}
@@ -82,6 +85,10 @@ foreach(TARGET_NAME_ ${RSODBC_TARGETS})
     else()
         add_library(${TARGET_NAME} STATIC $<TARGET_OBJECTS:objects>)
     endif()
+    target_sources(${TARGET_NAME} PRIVATE
+        ${IAM_PLUGINS_DIR}/test/BrowserSamlCacheTestProbe.cpp)
+    target_include_directories(${TARGET_NAME} PRIVATE
+        ${IAM_PLUGINS_DIR}/test)
     basic_settings(${TARGET_NAME})
     target_link_libraries_rsodbc(${TARGET_NAME})
     export_signatures(${TARGET_NAME})

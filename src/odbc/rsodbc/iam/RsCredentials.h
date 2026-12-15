@@ -9,6 +9,8 @@
 
 #include <aws/core/auth/AWSCredentialsProvider.h>
 
+#include <cstdint>
+
 namespace RedshiftODBC
 {
     class RsCredentials : public Redshift::IamSupport::IAMCredentials
@@ -122,6 +124,10 @@ namespace RedshiftODBC
 		///
 		/// 
 		void SetFixExpirationTime();
+
+        /// @brief Lowers expiration when a positive candidate is earlier.
+        /// @param in_expirationTime Candidate UTC epoch time in milliseconds.
+        void LowerExpirationTimeIfEarlier(int64_t in_expirationTime);
 
         /// @brief Destructor.
         ~RsCredentials();

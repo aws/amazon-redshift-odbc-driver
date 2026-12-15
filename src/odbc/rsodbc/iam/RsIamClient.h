@@ -14,6 +14,9 @@
 
 #include <aws/redshift-serverless/RedshiftServerlessClient.h>
 
+#include <cstdint>
+#include <optional>
+
 namespace RedshiftODBC
 {
     class RsIamClient
@@ -26,6 +29,25 @@ namespace RedshiftODBC
 
 		/// @brief Connect to retrieve AWS IAM Credentials.
 		void Connect();
+
+        /// @brief Lowers the process-cache expiration to an issuer deadline,
+        ///        keeping the same safety margin the persistent cache requires
+        ///        for reuse. Without the margin this cache would serve a token
+        ///        with milliseconds of validity left that the persistent cache
+        ///        in front of it would have refused.
+        ///
+        /// @param io_credentials       Credentials whose expiry may be lowered
+        /// @param in_issuerExpiration  Issuer UTC expiry in epoch milliseconds,
+        ///                             absent when the issuer gave none
+        /// @param in_persistentCacheActive  True only when persistent caching
+        ///                             is active for this connection. When
+        ///                             false the existing window is kept, so
+        ///                             a caller who did not opt in sees no
+        ///                             change in process-cache behavior.
+        static void ApplyIssuerExpirationMargin(
+            RsCredentials &io_credentials,
+            const std::optional<int64_t> &in_issuerExpiration,
+            bool in_persistentCacheActive);
 
         /// @brief Gets the PGOCredentials of the Iam Client.
         ///
@@ -53,6 +75,14 @@ namespace RedshiftODBC
     protected:
         /// @brief Infer the credentials provider to used given the connection attribute
         rs_string InferCredentialsProvider();
+
+        /// @brief Create IAM Configuration based on the AuthType given
+        ///
+        /// @param in_authType          IAM Auth Type
+        ///
+        /// @return A IAMConfiguration object for the given AuthType
+        Redshift::IamSupport::IAMConfiguration CreateIAMConfiguration(
+            const rs_string& in_authType = rs_string());
 
     private:
         /// @brief Send Describe cluster request to retrieve host and port
@@ -163,14 +193,6 @@ namespace RedshiftODBC
         /// 
         /// @exception ErrorException when any attribute in PGOSettings is not valid.
         void ValidateConnectionAttributes(const rs_string& in_authType);
-
-        /// @brief Create IAM Configuration based on the AuthType given
-        ///
-        /// @param in_authType          IAM Auth Type
-        ///
-        /// @return A IAMConfiguration object for the given AuthType
-        Redshift::IamSupport::IAMConfiguration CreateIAMConfiguration(
-            const rs_string& in_authType = rs_string());
 
         /// @brief Get the plugin name
         rs_string GetPluginName();

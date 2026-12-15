@@ -1,5 +1,6 @@
 #include "BrowserIdcAuthPlugin.h"
-	 
+#include "rs_secure_zero.h"
+
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -15,7 +16,12 @@
 #include "RegisterClientCacheKey.h"
 #include "IAMUtils.h"
 #include "WEBServer.h"
+#include "../cache/BrowserIdcCacheContext.h"
+#include "../cache/PersistentAuthCacheRuntime.h"
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/utils/DateTime.h>
+#include <limits>
+#include <mutex>
 
 #if (defined(_WIN32) || defined(_WIN64))
 #include <windows.h>
@@ -32,6 +38,18 @@ using namespace Redshift::IamSupport;
 using namespace Aws::SSOOIDC;
 using namespace Aws::SSOOIDC::Model;
 using namespace std::chrono;
+
+/*
+ * Cache diagnostics must never change an authentication or cache outcome, and
+ * RS_LOG can throw, so every persistent-cache log goes through this helper.
+ */
+#define IDC_SAFE_LOG_DEBUG(...)                                                \
+    do {                                                                       \
+        try {                                                                  \
+            RS_LOG_DEBUG("IAMIDC", __VA_ARGS__);                               \
+        } catch (...) {                                                        \
+        }                                                                      \
+    } while (false)
 
 namespace {
     /**
@@ -140,11 +158,30 @@ BrowserIdcAuthPlugin::BrowserIdcAuthPlugin(
     const std::map<rs_string, rs_string> &in_argsMap)
     : NativePluginCredentialsProvider(in_config, in_argsMap) {
     RS_LOG_DEBUG("IAMIDC", "BrowserIdcAuthPlugin::BrowserIdcAuthPlugin");
-    RS_LOG_DEBUG("IAMIDC", "Current UTC time:%ld", system_clock::to_time_t(system_clock::now()));
+    RS_LOG_DEBUG("IAMIDC", "Current UTC time:%lld",
+                 static_cast<long long>(system_clock::to_time_t(system_clock::now())));
     InitArgumentsMap();
+
+    // Activate only for direct BrowserIdcAuthPlugin with explicit opt-in and
+    // no cache or profile override.
+    const bool persistentCacheActive =
+        AuthCache::PersistentBrowserIdcCacheActivates(
+            m_config.GetPluginName(), m_config.GetAuthProfile(),
+            m_config.GetEnablePersistentCache(), m_config.GetDisableCache());
+    IDC_SAFE_LOG_DEBUG(
+        "Persistent cache activation: requested=%s, disabled=%s, active=%s",
+        m_config.GetEnablePersistentCache() ? "true" : "false",
+        m_config.GetDisableCache() ? "true" : "false",
+        persistentCacheActive ? "true" : "false");
+    if (persistentCacheActive) {
+        m_cacheRuntime = AuthCache::CreatePlatformPersistentAuthCacheRuntime();
+        IDC_SAFE_LOG_DEBUG("Persistent cache runtime: %s",
+                           m_cacheRuntime ? "available" : "unavailable");
+    }
 }
 
 BrowserIdcAuthPlugin::~BrowserIdcAuthPlugin() {
+    ClearFreshAuthToken();
     RS_LOG_DEBUG("IAMIDC", "BrowserIdcAuthPlugin::~BrowserIdcAuthPlugin");
 }
 
@@ -218,7 +255,206 @@ void BrowserIdcAuthPlugin::ValidateArgumentsMap() {
 
 rs_string BrowserIdcAuthPlugin::GetAuthToken() {
     RS_LOG_DEBUG("IAMIDC", "BrowserIdcAuthPlugin::GetAuthToken");
-	return GetIdcToken();
+    m_returnedTokenExpirationUtcMillis.reset();
+    ClearFreshAuthToken();
+
+    // Try persistent state before the unchanged fresh browser acquisition.
+    if (m_cacheRuntime) {
+        rs_string token;
+        if (TryPersistentCache(token)) {
+            return token;
+        }
+    }
+    return GetIdcToken();
+}
+
+rs_string BrowserIdcAuthPlugin::ProcessCreateTokenResult(
+    const CreateTokenResult &in_result) {
+    // Reject missing token material before publishing any expiration.
+    const rs_string accessToken = in_result.GetAccessToken();
+    if (accessToken.empty()) {
+        IAMUtils::ThrowConnectionExceptionWithInfo(
+            "IdC authentication failed : The credential token couldn't "
+            "be created.");
+    }
+
+    // Convert the positive relative lifetime to an overflow-safe UTC deadline.
+    m_returnedTokenExpirationUtcMillis.reset();
+    const int expiresInSeconds = in_result.GetExpiresIn();
+    const int64_t now = Aws::Utils::DateTime::Now().Millis();
+    if (expiresInSeconds > 0 && now > 0) {
+        const int64_t lifetimeMillis =
+            static_cast<int64_t>(expiresInSeconds) * 1000;
+        if (lifetimeMillis <=
+            (std::numeric_limits<int64_t>::max)() - now) {
+            m_returnedTokenExpirationUtcMillis = now + lifetimeMillis;
+        }
+    }
+    return accessToken;
+}
+
+void BrowserIdcAuthPlugin::SetPersistentCacheRuntime(
+    std::unique_ptr<AuthCache::PersistentAuthCacheRuntime> in_runtime) noexcept {
+    m_cacheRuntime = std::move(in_runtime);
+}
+
+bool BrowserIdcAuthPlugin::BuildCacheRequest(
+    AuthCache::CacheRequest &out_request, const char *&out_reason) const {
+    out_reason = "none";
+    try {
+        // Use the same effective state as token acquisition: IdC arguments and
+        // defaults from m_argsMap, the per-instance display name, and target
+        // settings from m_config.
+        AuthCache::BrowserIdcContextInputs inputs;
+        const auto issuer = m_argsMap.find(KEY_IDC_ISSUER_URL);
+        inputs.issuerUrl =
+            issuer == m_argsMap.end() ? rs_string() : issuer->second;
+        const auto region = m_argsMap.find(KEY_IDC_REGION);
+        inputs.idcRegion =
+            region == m_argsMap.end() ? rs_string() : region->second;
+        inputs.effectiveClientDisplayName = m_idcClientDisplayName;
+        inputs.scopes.push_back(REDSHIFT_IDC_CONNECT_SCOPE);
+        inputs.endpointHost = m_config.GetHost();
+        inputs.database = m_config.GetDatabase();
+
+        std::optional<std::vector<uint8_t>> context =
+            AuthCache::BuildBrowserIdcAcquisitionContext(inputs);
+        if (!context) {
+            // Names the ineligible group, never a value: the issuer, region,
+            // display name, scope, host and database are all identity.
+            out_reason = "context";
+            return false;
+        }
+
+        // InitArgumentsMap supplies the same timeout used by WEBServer.
+        const auto timeout = m_argsMap.find(IAM_KEY_IDP_RESPONSE_TIMEOUT);
+        if (timeout == m_argsMap.end()) {
+            out_reason = "timeout_absent";
+            return false;
+        }
+        const int timeoutSeconds = std::stoi(timeout->second);
+        if (timeoutSeconds <= 0) {
+            out_reason = "timeout_invalid";
+            return false;
+        }
+        out_request.context = std::move(*context);
+        out_request.method = AuthCache::AuthMethod::BrowserIdc;
+        out_request.idpResponseTimeoutSeconds =
+            static_cast<uint32_t>(timeoutSeconds);
+        out_request.minimumRemainingLifetimeMillis =
+            AuthCache::kMinimumRemainingLifetimeMillis;
+        // The coordinator restarts the IdP timeout for the salt lock and
+        // again for the entry lock. One deadline from the process steady
+        // clock, the same source the platform clock reads, bounds the sum of
+        // those lock waits by a single browser timeout. It does not bound the
+        // connection: a lock timeout still falls through to a fresh browser
+        // acquisition with its own timeout.
+        out_request.outerDeadline =
+            std::chrono::steady_clock::now() +
+            std::chrono::seconds(timeoutSeconds);
+        return true;
+    } catch (...) {
+        out_reason = "timeout_malformed";
+        return false;
+    }
+}
+
+AuthCache::AuthState BrowserIdcAuthPlugin::BuildFreshState() const {
+    AuthCache::AuthState state;
+    if (!m_returnedTokenExpirationUtcMillis || m_freshAuthToken.empty()) {
+        return state;
+    }
+
+    // Persist only the access token and its exact issuer expiration.
+    state.kind = AuthCache::CredentialKind::IdentityCenterAccessToken;
+    state.expirationUtcMillis = *m_returnedTokenExpirationUtcMillis;
+    state.accessToken = AuthCache::SecretBytes::FromString(m_freshAuthToken);
+    return state;
+}
+
+bool BrowserIdcAuthPlugin::RestoreState(AuthCache::AuthState &&io_state,
+                                        rs_string &out_token) {
+    if (!AuthCache::IsValidAuthState(
+            io_state, AuthCache::AuthMethod::BrowserIdc) ||
+        io_state.kind != AuthCache::CredentialKind::IdentityCenterAccessToken) {
+        return false;
+    }
+
+    // Copy the validated token and publish its bound expiration together.
+    rs_string restored(
+        reinterpret_cast<const char *>(io_state.accessToken.Data()),
+        io_state.accessToken.Size());
+    out_token.swap(restored);
+    m_returnedTokenExpirationUtcMillis = io_state.expirationUtcMillis;
+    return true;
+}
+
+bool BrowserIdcAuthPlugin::TryPersistentCache(rs_string &out_token) {
+    AuthCache::CacheRequest request;
+    const char *bypassReason = "none";
+    if (!BuildCacheRequest(request, bypassReason)) {
+        IDC_SAFE_LOG_DEBUG("Persistent cache bypassed: reason=%s",
+                           bypassReason);
+        return false;
+    }
+
+    IDC_SAFE_LOG_DEBUG("Persistent cache lookup started");
+
+    // Let the coordinator restore a token or serialize one browser acquisition.
+    AuthCache::CacheResult result = m_cacheRuntime->Cache().GetOrAcquire(
+        request, [this]() {
+            rs_string fresh = GetIdcToken();
+            ClearFreshAuthToken();
+            m_freshAuthToken.swap(fresh);
+            try {
+                return BuildFreshState();
+            } catch (...) {
+                // Authentication succeeded; persistence remains best effort.
+                return AuthCache::AuthState();
+            }
+        });
+
+    // Fresh results use the callback's token even when persistence failed.
+    if (result.source == AuthCache::CacheSource::Fresh) {
+        if (m_freshAuthToken.empty()) {
+            IAMUtils::ThrowConnectionExceptionWithInfo(
+                "IdC authentication failed : The credential token couldn't "
+                "be created.");
+        }
+        out_token = m_freshAuthToken;
+        ClearFreshAuthToken();
+        IDC_SAFE_LOG_DEBUG(
+            "Persistent cache miss: fresh credential acquired, persisted=%s",
+            result.persisted ? "true" : "false");
+        return true;
+    }
+    if (result.source != AuthCache::CacheSource::Persistent || !result.state) {
+        // The coordinator already logged the specific bypass reason.
+        IDC_SAFE_LOG_DEBUG("Persistent cache unavailable; using existing flow");
+        return false;
+    }
+
+    bool restored = false;
+    try {
+        restored = RestoreState(std::move(*result.state), out_token);
+    } catch (...) {
+        IDC_SAFE_LOG_DEBUG("Persistent cache hit restore failed");
+        return false;
+    }
+    IDC_SAFE_LOG_DEBUG(
+        "Persistent cache hit: restored=%s, expiresAtUtcMillis=%lld",
+        restored ? "true" : "false",
+        static_cast<long long>(
+            m_returnedTokenExpirationUtcMillis.value_or(0)));
+    return restored;
+}
+
+void BrowserIdcAuthPlugin::ClearFreshAuthToken() noexcept {
+    if (!m_freshAuthToken.empty()) {
+        // Clear the temporary persistence copy before releasing its storage.
+        rs_secure_zero(&m_freshAuthToken[0], m_freshAuthToken.size());
+        m_freshAuthToken.clear();
+    }
 }
 
 std::string BrowserIdcAuthPlugin::GetIdcToken() {
@@ -470,15 +706,8 @@ void BrowserIdcAuthPlugin::LaunchBrowser(const std::string &uri)
         CreateTokenOutcome createTokenOutcome = pIdcClient_->CreateToken(request);
 
         if(createTokenOutcome.IsSuccess()) {
-            std::string access_token =
-                createTokenOutcome.GetResult().GetAccessToken();
-            if (access_token.empty()) {
-                IAMUtils::ThrowConnectionExceptionWithInfo(
-                    "IdC authentication failed : The credential token couldn't "
-                    "be created.");
-            }
             RS_LOG_DEBUG("IAMIDC", "Fetched an IdC token successfully");
-            return access_token;
+            return ProcessCreateTokenResult(createTokenOutcome.GetResult());
         } 
         else {
             const auto errorType = createTokenOutcome.GetError().GetErrorType();
@@ -599,8 +828,10 @@ std::string BrowserIdcAuthPlugin::BuildOidcHostUrl(const std::string& idcRegion)
         return "";
     }
     
-    // Validate region format to prevent injection attacks
-    static const std::regex regionPattern("^[a-z]{2,3}(-[a-z]+)+-[0-9]+$");
+    // Validate region format to prevent injection attacks. Cache identity
+    // normalization applies the same pattern, so the two cannot drift.
+    static const std::regex regionPattern{
+        std::string(AuthCache::kAwsRegionPattern)};
     bool isValidRegion = std::regex_match(normalizedRegion, regionPattern);
     
     if (!isValidRegion) {
