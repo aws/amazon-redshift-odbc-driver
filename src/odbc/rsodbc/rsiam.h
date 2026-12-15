@@ -97,6 +97,7 @@ struct RS_IAM_CONN_PROPS_INFO {
   char szIssuerUrl[MAX_IAM_BUF_VAL];
   char szIdcRegion[MAX_IDEN_LEN];
   bool isDisableCache; 
+  bool isEnablePersistentCache; // EnablePersistentCache, false by default
   int iStsConnectionTimeout; 
   bool isGroupFederation;
   long lIdcResponseTimeout; // idc_response_timeout

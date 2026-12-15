@@ -169,6 +169,11 @@ namespace IamSupport
         encoder.Add(in_settings.m_database);
         encoder.Add(in_settings.m_sslMode);
         encoder.AddBool(in_settings.m_disableCache);
+        /* A connection that opted into persistent caching can put a restored token into
+           this cache, so a later connection that opted out, or set DisableCache on the
+           native route, must not be served that entry. */
+        encoder.AddBool(in_settings.m_enablePersistentCache);
+        encoder.AddBool(in_settings.m_disablePersistentCache);
         encoder.Add(in_settings.m_managedVpcUrl);
 
         // HTTPS proxy used to reach the IdP and the AWS endpoints.

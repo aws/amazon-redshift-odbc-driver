@@ -127,6 +127,15 @@ void RsCredentials::SetFixExpirationTime()
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+void RsCredentials::LowerExpirationTimeIfEarlier(int64_t in_expirationTime)
+{
+    // Ignore absent/invalid issuer lifetimes and never extend existing expiry.
+    if (in_expirationTime > 0 && in_expirationTime < m_expirationTime)
+    {
+        m_expirationTime = in_expirationTime;
+    }
+}
+
 void RsCredentials::SetExpirationTime(int64_t in_expirationTime)
 {
     m_expirationTime = in_expirationTime;

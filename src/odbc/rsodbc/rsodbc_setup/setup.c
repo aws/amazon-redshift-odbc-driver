@@ -31,6 +31,7 @@
 #include <prsht.h>
 #include  "resource.h"
 #include "version.h"
+#include "rs_dsn_attributes.h"
 #include <openssl/evp.h>
 
 #define ODBC_INI "ODBC.INI"
@@ -141,6 +142,7 @@
 #define RS_ENABLE_TABLE_TYPES					"EnableTableTypes"
 #define RS_BOOLS_AS_CHAR						"BoolsAsChar"
 #define RS_ENFORCE_SINGLE_STATEMENT				"EnforceSingleStatement"
+#define RS_ENABLE_PERSISTENT_CACHE				"EnablePersistentCache"
 
 #define RS_TCP_PROXY_HOST       "ProxyHost"
 #define RS_TCP_PROXY_PORT       "ProxyPort"
@@ -282,6 +284,7 @@
 #define DFLT_ENABLE_TABLE_TYPES "1"
 #define DFLT_BOOL_AS_CHAR "0"
 #define DFLT_ENFORCE_SINGLE_STATEMENT "0"
+#define DFLT_ENABLE_PERSISTENT_CACHE "0"
 
 #define DFLT_PROXY_HOST ""
 #define DFLT_PROXY_PORT ""
@@ -321,7 +324,7 @@
  * number of elements in rs_dsn_attrs[]. Increment it by one whenever an attribute
  * is added to rs_dsn_attrs[]. The compile-time check after that table enforces it.
  */
-#define DD_DSN_ATTR_COUNT 118
+#define DD_DSN_ATTR_COUNT 119
 
 #define ODBC_GLB_ATTR_COUNT (2 + 1) // LogLevel, LogPath
 
@@ -519,6 +522,7 @@ static const rs_dsn_attr_t rs_dsn_attrs[] =
 { RS_ENABLE_TABLE_TYPES, DFLT_ENABLE_TABLE_TYPES },
 { RS_BOOLS_AS_CHAR, DFLT_BOOL_AS_CHAR },
 { RS_ENFORCE_SINGLE_STATEMENT, DFLT_ENFORCE_SINGLE_STATEMENT },
+{ RS_ENABLE_PERSISTENT_CACHE, DFLT_ENABLE_PERSISTENT_CACHE },
 { RS_TCP_PROXY_HOST, DFLT_PROXY_HOST },
 { RS_TCP_PROXY_PORT, DFLT_PROXY_PORT },
 { RS_TCP_PROXY_USER_NAME, DFLT_PROXY_UID },
@@ -671,6 +675,7 @@ static const rs_dsn_attr_t rs_dsn_code2name[] =
 { RS_ENABLE_TABLE_TYPES, RS_ENABLE_TABLE_TYPES },
 { RS_BOOLS_AS_CHAR, RS_BOOLS_AS_CHAR },
 { RS_ENFORCE_SINGLE_STATEMENT, RS_ENFORCE_SINGLE_STATEMENT },
+{ RS_ENABLE_PERSISTENT_CACHE, RS_ENABLE_PERSISTENT_CACHE },
 { RS_TCP_PROXY_HOST, RS_TCP_PROXY_HOST },
 { RS_TCP_PROXY_PORT, RS_TCP_PROXY_PORT },
 { RS_TCP_PROXY_USER_NAME, RS_TCP_PROXY_USER_NAME },
@@ -902,6 +907,7 @@ static int rs_idp_controls[] =
 	IDC_IDP_ST,
 	IDC_IDP_MANAGED_VPC_STATIC,
 	IDC_IDP_MANAGED_VPC,
+	IDC_ENABLE_PERSISTENT_CACHE,
 	0
 };
 
@@ -1169,6 +1175,7 @@ static int rs_azure_browser_controls[] =
 	IDC_WORKGROUP,
 	IDC_MANAGED_VPC_STATIC,
     IDC_MANAGED_VPC,
+	IDC_ENABLE_PERSISTENT_CACHE,
 	0
 };
 
@@ -1193,6 +1200,7 @@ static rs_dialog_controls rs_azure_browser_val_controls[] =
 	{ IDC_STS_EPU,  RS_TEXT_CONTROL, RS_IAM_STS_ENDPOINT_URL },
 	{IDC_WORKGROUP,  RS_TEXT_CONTROL, RS_WORKGROUP },
 	{IDC_MANAGED_VPC,  RS_TEXT_CONTROL, RS_VPC_ENDPOINT_URL },
+	{ IDC_ENABLE_PERSISTENT_CACHE, RS_CHECKBOX_CONTROL, RS_ENABLE_PERSISTENT_CACHE },
 	{ 0,  RS_NONE_CONTROL,"" }
 };
 
@@ -1221,6 +1229,7 @@ static int rs_azure_browser_oauth2_controls[] =
 	IDC_WORKGROUP,
 	IDC_MANAGED_VPC_STATIC,
     IDC_MANAGED_VPC,
+	IDC_ENABLE_PERSISTENT_CACHE,
 	0
 };
 
@@ -1238,6 +1247,7 @@ static rs_dialog_controls rs_azure_browser_oauth2_val_controls[] =
 	{IDC_SERVERLESS, RS_CHECKBOX_CONTROL, RS_SERVERLESS },
 	{IDC_WORKGROUP,  RS_TEXT_CONTROL, RS_WORKGROUP },
 	{IDC_MANAGED_VPC,  RS_TEXT_CONTROL, RS_VPC_ENDPOINT_URL },
+	{ IDC_ENABLE_PERSISTENT_CACHE, RS_CHECKBOX_CONTROL, RS_ENABLE_PERSISTENT_CACHE },
 	{ 0,  RS_NONE_CONTROL,"" }
 };
 
@@ -1273,6 +1283,7 @@ static int rs_saml_browser_controls[] =
 	IDC_WORKGROUP,
 	IDC_MANAGED_VPC_STATIC,
     IDC_MANAGED_VPC,
+	IDC_ENABLE_PERSISTENT_CACHE,
 	0
 };
 
@@ -1295,6 +1306,7 @@ static rs_dialog_controls rs_saml_browser_val_controls[] =
 	{ IDC_STS_EPU,  RS_TEXT_CONTROL, RS_IAM_STS_ENDPOINT_URL },
 	{IDC_WORKGROUP,  RS_TEXT_CONTROL, RS_WORKGROUP },
 	{IDC_MANAGED_VPC,  RS_TEXT_CONTROL, RS_VPC_ENDPOINT_URL },
+	{ IDC_ENABLE_PERSISTENT_CACHE, RS_CHECKBOX_CONTROL, RS_ENABLE_PERSISTENT_CACHE },
 	{ 0,  RS_NONE_CONTROL,"" }
 };
 
@@ -1564,6 +1576,7 @@ static int rs_idc_browser_auth_controls[] =
 	IDC_IDC_CLIENT_DISPLAY_NAME,
 	IDC_MANAGED_VPC_STATIC,
     IDC_MANAGED_VPC,
+	IDC_ENABLE_PERSISTENT_CACHE,
 	0
 };
 
@@ -1576,6 +1589,7 @@ static rs_dialog_controls rs_idc_browser_auth_val_controls[] =
 	{ IDC_IDP_RESPONSE_TIMEOUT, RS_TEXT_CONTROL, RS_IDP_RESPONSE_TIMEOUT },
 	{ IDC_IDC_CLIENT_DISPLAY_NAME, RS_TEXT_CONTROL, RS_IDC_CLIENT_DISPLAY_NAME },
 	{ IDC_MANAGED_VPC,  RS_TEXT_CONTROL, RS_VPC_ENDPOINT_URL },
+	{ IDC_ENABLE_PERSISTENT_CACHE, RS_CHECKBOX_CONTROL, RS_ENABLE_PERSISTENT_CACHE },
 	{ 0,  RS_NONE_CONTROL,"" }
 };
 
@@ -1779,6 +1793,8 @@ ConfigDSN(
 	int len;
 	HKEY helpKey;
 	char original_dsn_name[MAXDSNAME];	/* Original data source name */
+	BOOL persistent_cache_was_supplied = FALSE;
+	char supplied_persistent_cache[MAXVALLEN] = "";
 
 
 //	MessageBox(hwnd, "Debug", NULL, MB_ICONEXCLAMATION | MB_OK);
@@ -1829,6 +1845,20 @@ ConfigDSN(
 		GlobalUnlock(rs_dsn_setup_handle);
 		GlobalFree(rs_dsn_setup_handle);
 		return FALSE;
+	}
+	if (connect_str)
+	{
+		const char *supplied_value =
+			rs_dsn_find_attribute(connect_str, RS_ENABLE_PERSISTENT_CACHE);
+		if (supplied_value)
+		{
+			strncpy(supplied_persistent_cache, supplied_value,
+				sizeof(supplied_persistent_cache) - 1);
+			supplied_persistent_cache[sizeof(supplied_persistent_cache) - 1] = '\0';
+			persistent_cache_was_supplied = TRUE;
+			rs_dsn_set_attr(rs_dsn_setup_ctxt,
+				RS_ENABLE_PERSISTENT_CACHE, supplied_persistent_cache);
+		}
 	}
 	rs_dsn_log(__LINE__, "odbc_glb_attrs <- rs_odbc_glb (defaults) ", helpfile_url);
 	memcpy(&rs_dsn_setup_ctxt->odbc_glb_attrs, rs_odbc_glb_attrs, sizeof(rs_odbc_glb_attrs));
@@ -1951,6 +1981,13 @@ endif
 				result = FALSE;
 			else
 			{
+				/* An explicitly supplied cache value outranks the stored DSN. */
+				if (persistent_cache_was_supplied)
+				{
+					rs_dsn_set_attr(rs_dsn_setup_ctxt,
+						RS_ENABLE_PERSISTENT_CACHE,
+						supplied_persistent_cache);
+				}
 		/* Save passed variables for access from dialog handler */
 				rs_dsn_setup_ctxt->is_new_dsn_name = FALSE;
 /*	the SSL tab needs an auth type before the Connect tab is ever rendered */
@@ -2166,6 +2203,10 @@ static LRESULT CALLBACK rs_dsn_connect_sheet(HWND hwndDlg, UINT message, WPARAM 
 			curAuthType = get_auth_type_for_control(rs_dsn_setup_ctxt);
 			/* Publish it for the SSL tab, which gates allow/prefer on it. */
 			rs_dsn_setup_ctxt->auth_type_index = curAuthType;
+			CheckDlgButton(
+				hwndDlg, IDC_ENABLE_PERSISTENT_CACHE,
+				rs_dsn_boolean_value_is_true(rs_dsn_get_attr(
+					rs_dsn_setup_ctxt, RS_ENABLE_PERSISTENT_CACHE)));
 			ComboBox_SetCurSel(GetDlgItem(hwndDlg, IDC_COMBO_AUTH_TYPE), curAuthType);
 			set_dlg_items_based_on_auth_type(curAuthType, hwndDlg, rs_dsn_setup_ctxt);
 
@@ -2258,7 +2299,8 @@ static LRESULT CALLBACK rs_dsn_connect_sheet(HWND hwndDlg, UINT message, WPARAM 
 //							char szBuf[256];
 							char *auth_type = szAuthTypes[n];
 
-							rs_dsn_setup_ctxt = (rs_dsn_setup_ptr_t) GetWindowLongPtr(hwndDlg, DWLP_USER);
+							rs_dsn_setup_ctxt = (rs_dsn_setup_ptr_t)
+								GetWindowLongPtr(hwndDlg, DWLP_USER);
 							if (rs_dsn_setup_ctxt) {
 								/* The SSL tab reads this to gate allow/prefer. */
 								rs_dsn_setup_ctxt->auth_type_index = n;
@@ -2880,6 +2922,7 @@ static LRESULT CALLBACK rs_dsn_failover_sheet(HWND hwndDlg, UINT message, WPARAM
 static BOOL rs_dsn_setup_prop_sheet(HWND hwndOwner, rs_dsn_setup_ptr_t rs_dsn_setup_ctxt)
 {
 	int propPageIndex;
+	INT_PTR sheetResult;
 
 	rs_dsn_log(__LINE__, "rs_dsn_setup_prop_sheets()");
 
@@ -2945,9 +2988,16 @@ static BOOL rs_dsn_setup_prop_sheet(HWND hwndOwner, rs_dsn_setup_ptr_t rs_dsn_se
     psh.nStartPage = 0;
     psh.ppsp = (LPCPROPSHEETPAGE) &psp;
     psh.pfnCallback = (PFNPROPSHEETCALLBACK) rs_dsn_main_sheet;
-    /* PropertySheet returns 0 for Cancel and -1 for failure; only a positive result
-     * means the dialog was accepted. */
-    if (0 < PropertySheet(&psh)) {
+	/*
+	 * PropertySheet hosts the five tab pages above in one modal DSN dialog.
+	 * It returns a positive value only after the user chooses OK/Apply, zero
+	 * after Cancel, and -1 on creation failure. Persist the in-memory values
+	 * only for the positive result so Test Connection followed by Cancel never
+	 * writes pending edits to ODBC.INI.
+	 */
+	sheetResult = PropertySheet(&psh);
+	if (rs_dsn_property_sheet_was_applied(sheetResult))
+	{
 		rs_dsn_log(__LINE__, "** PropertySHeet finished ok **");
 		rs_dsn_write_attrs(hwndOwner, rs_dsn_setup_ctxt);
 		return TRUE;
@@ -3180,7 +3230,13 @@ static void set_idp_dlg_items(rs_dialog_controls idp_controls[], HWND hwndDlg, r
 		else
 		if (idp_controls[id].type == RS_CHECKBOX_CONTROL)
 		{
-			CheckDlgButton(hwndDlg, idp_controls[id].control, rs_dsn_bool_attr(rs_dsn_setup_ctxt, idp_controls[id].dsn_entry));
+			/* The cache checkbox itself holds its pending value until Apply. */
+			if (idp_controls[id].control != IDC_ENABLE_PERSISTENT_CACHE)
+			{
+				CheckDlgButton(hwndDlg, idp_controls[id].control,
+					rs_dsn_bool_attr(rs_dsn_setup_ctxt,
+						idp_controls[id].dsn_entry));
+			}
 		}
 		else
 		if (idp_controls[id].type == RS_DROP_DOWN_CONTROL)
@@ -3297,6 +3353,14 @@ static void rs_dsn_read_idp_items(HWND hdlg, rs_dsn_setup_ptr_t rs_dsn_setup_ctx
 	HWND lb = GetDlgItem(hdlg, IDC_COMBO_AUTH_TYPE);
 	int n = ComboBox_GetCurSel(lb);
 	char *curAuthType = szAuthTypes[n];
+
+	/* A hidden checkbox must not persist consent for an unsupported method. */
+	if (n != AUTH_BROWSER_AZURE && n != AUTH_BROWSER_SAML &&
+		n != AUTH_BROWSER_AZURE_OAUTH2 && n != AUTH_BROWSER_IDC)
+	{
+		rs_dsn_set_attr(rs_dsn_setup_ctxt,
+			RS_ENABLE_PERSISTENT_CACHE, "0");
+	}
 
 	if (strcmp(curAuthType, szAuthTypes[AUTH_STANDARD]) == 0) {
 		rs_dsn_set_attr(rs_dsn_setup_ctxt, RS_AUTH_TYPE, "");
@@ -3804,6 +3868,8 @@ rs_dsn_read_connect_tab(HWND hdlg, rs_dsn_setup_ptr_t rs_dsn_setup_ctxt)
 		rs_dsn_read_text_entry(hdlg, rs_dsn_setup_ctxt, IDC_PWD, "Password");
 		rs_dsn_read_text_entry(hdlg, rs_dsn_setup_ctxt, IDC_PORT, "PortNumber");
 		rs_dsn_read_text_entry(hdlg, rs_dsn_setup_ctxt, IDC_AUTH_PROFILE, RS_IAM_AUTH_PROFILE);
+		rs_DSN_GET_CHECKBOX(hdlg, rs_dsn_setup_ctxt,
+			IDC_ENABLE_PERSISTENT_CACHE, RS_ENABLE_PERSISTENT_CACHE);
 
 		// IDP
 		rs_dsn_read_idp_items(hdlg, rs_dsn_setup_ctxt);

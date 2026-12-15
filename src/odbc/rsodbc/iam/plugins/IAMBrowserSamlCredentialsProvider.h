@@ -4,6 +4,7 @@
 #include "IAMSamlPluginCredentialsProvider.h"
 
 #include <map>
+#include <memory>
 #include <aws/core/utils/xml/XmlSerializer.h>
 
 #include "../rs_iam_support.h"
@@ -13,6 +14,13 @@ namespace Redshift
 {
     namespace IamSupport
     {
+        namespace AuthCache
+        {
+            struct AuthState;
+            struct CacheRequest;
+            class PersistentAuthCacheRuntime;
+        }
+
         /// @brief IAMPluginCredentialsProvider implementation class.
         ///        Retrieves AWSCredentials using URI plug-in.
         class IAMBrowserSamlCredentialsProvider : public IAMSamlPluginCredentialsProvider
@@ -80,7 +88,49 @@ namespace Redshift
             /// @brief Destructor
             ~IAMBrowserSamlCredentialsProvider();
 
+        protected:
+            /// Captures the selected role only after a successful STS exchange.
+            void OnSamlRoleSelected(
+                const rs_string& in_roleArn,
+                const rs_string& in_principalArn) noexcept override;
+
+            /**
+             * @brief Keeps STS expiration only while this cache is active.
+             * @return True when a persistent cache runtime is available.
+             */
+            bool PreserveStsExpiration() const noexcept override;
+
+            /// Builds cache identity from the existing flow's effective
+            /// inputs. On failure out_reason names the ineligible input
+            /// group so an operator can tell which setting to fix; it
+            /// never carries a value.
+            bool BuildCacheRequest(AuthCache::CacheRequest& out_request,
+                                   const char*& out_reason) const;
+            /// Restores or coordinates acquisition; false continues fresh auth.
+            bool TryPersistentCache(
+                Aws::Auth::AWSCredentials& out_credentials) override;
+            /// Replaces the runtime through a protected injection seam.
+            void SetPersistentCacheRuntime(
+                std::unique_ptr<AuthCache::PersistentAuthCacheRuntime>
+                    in_runtime) noexcept;
+
         private:
+            /** Present only when activation and platform setup both succeed. */
+            std::unique_ptr<AuthCache::PersistentAuthCacheRuntime>
+                m_cacheRuntime;
+
+            /// Converts fresh STS credentials and final SAML state for storage.
+            AuthCache::AuthState BuildFreshState(
+                const Aws::Auth::AWSCredentials& in_credentials) const;
+            /// Restores one validated role session into provider-local state.
+            bool RestoreState(AuthCache::AuthState&& io_state,
+                              Aws::Auth::AWSCredentials& out_credentials);
+
+            /// Role ARN selected by the successful SAML exchange.
+            rs_string m_selectedRoleArn;
+            /// Principal ARN selected by the successful SAML exchange.
+            rs_string m_selectedPrincipalArn;
+
             /// @brief Disabled assignment operator to avoid warning.
             IAMBrowserSamlCredentialsProvider& operator=(const IAMBrowserSamlCredentialsProvider& in_URIProvider);
             // LINUX is used in Mac build too, so order of LINUX and APPLE are important

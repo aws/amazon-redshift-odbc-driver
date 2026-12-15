@@ -4,6 +4,8 @@
 
 #include "rslock.h"
 #include "RsIamClient.h"
+#include "BrowserIdcAuthPlugin.h"
+#include "cache/PersistentAuthCache.h"
 #include "IAMUtils.h"
 #include "RsSettings.h"
 #include <rslog.h>
@@ -202,6 +204,18 @@ void RsIamClient::Connect()
             m_credentials.SetIdpToken(idp_token);
         }
         m_credentials.SetFixExpirationTime();
+        // BrowserIdc tokens can expire before the fixed process-cache window.
+        // Only tighten that window when persistent caching is actually active:
+        // the clamp exists so the two cache tiers agree, so a connection that
+        // never opted in must keep its existing process-cache behavior.
+        BrowserIdcAuthPlugin *browserIdcProvider =
+            dynamic_cast<BrowserIdcAuthPlugin *>(credentialsProvider.get());
+        if (browserIdcProvider != nullptr) {
+            ApplyIssuerExpirationMargin(
+                m_credentials,
+                browserIdcProvider->GetReturnedTokenExpirationUtcMillis(),
+                browserIdcProvider->IsPersistentCacheActive());
+        }
     }
 }
 
@@ -1045,6 +1059,30 @@ rs_string RsIamClient::InferCredentialsProvider()
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+void RsIamClient::ApplyIssuerExpirationMargin(
+    RsCredentials &io_credentials,
+    const std::optional<int64_t> &in_issuerExpiration,
+    bool in_persistentCacheActive)
+{
+    // The clamp exists so the process cache and the persistent cache agree, so
+    // it must not change behavior for a connection that never opted in. The
+    // issuer expiry is published on the fresh path either way, so this gate is
+    // the only thing keeping an opted-out connection on its existing window.
+    if (!in_persistentCacheActive || !in_issuerExpiration)
+    {
+        return;
+    }
+
+    // Reuse requires the same remaining lifetime the persistent cache does,
+    // so subtract that margin before lowering the fixed window. A deadline
+    // already inside the margin yields an immediately stale entry, which is
+    // the intended outcome: the next connection authenticates afresh.
+    io_credentials.LowerExpirationTimeIfEarlier(
+        *in_issuerExpiration -
+        static_cast<int64_t>(AuthCache::kMinimumRemainingLifetimeMillis));
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 IAMConfiguration RsIamClient::CreateIAMConfiguration(const rs_string& in_authType)
 {
     IAMConfiguration config;
@@ -1062,7 +1100,14 @@ IAMConfiguration RsIamClient::CreateIAMConfiguration(const rs_string& in_authTyp
     /* Region, Host and IsCname resolve the STS client region for Profile and Plugin */
     config.SetRegion(m_settings.m_awsRegion);
     config.SetHost(m_settings.m_host);
+    config.SetDatabase(m_settings.m_database);
     config.SetIsCname(m_settings.m_isCname);
+    config.SetEnablePersistentCache(m_settings.m_enablePersistentCache);
+    // BrowserIdc carries its persistence override separately so its legacy
+    // process-cache behavior remains unchanged.
+    config.SetDisableCache(m_settings.m_disableCache ||
+                           m_settings.m_disablePersistentCache);
+    config.SetGroupFederation(m_settings.m_groupFederation);
 
     /* Username and password for Profile and Plugin */
     config.SetUser(m_settings.m_username);

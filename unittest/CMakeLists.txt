@@ -5,6 +5,9 @@ find_gtest()
 
 # Add all test files in the current directory to a variable
 file(GLOB TEST_SOURCES *.cpp)
+if (NOT WIN32)
+    list(FILTER TEST_SOURCES EXCLUDE REGEX "windows_persistent_auth_cache_test\\.cpp$")
+endif()
 configure_file(${CMAKE_SOURCE_DIR}/version.txt ${CMAKE_CURRENT_BINARY_DIR}/version.txt COPYONLY)
 
 # Add an executable for all the tests
@@ -17,6 +20,29 @@ add_custom_command(TARGET ${EXECUTABLE_NAME} POST_BUILD
         ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/root.crt
         $<TARGET_FILE_DIR:${EXECUTABLE_NAME}>)
 
+# Windows unit tests need a direct static copy because the test DLL keeps a
+# narrow export ABI. Unix tests link the cache through the static test driver.
+set(PERSISTENT_AUTH_CACHE_DIR ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam/cache)
+if (WIN32)
+    set(PERSISTENT_AUTH_CACHE_SOURCES
+        ${PERSISTENT_AUTH_CACHE_DIR}/BrowserIdcCacheContext.cpp
+        ${PERSISTENT_AUTH_CACHE_DIR}/BrowserSamlCacheContext.cpp
+        ${PERSISTENT_AUTH_CACHE_DIR}/PersistentAuthCache.cpp
+        ${PERSISTENT_AUTH_CACHE_DIR}/PersistentAuthCacheCodec.cpp
+        ${PERSISTENT_AUTH_CACHE_DIR}/PersistentAuthCacheRuntime.cpp
+        ${PERSISTENT_AUTH_CACHE_DIR}/WindowsPersistentAuthCache.cpp)
+    add_library(persistent_auth_cache_test_lib STATIC ${PERSISTENT_AUTH_CACHE_SOURCES})
+    target_include_directories(persistent_auth_cache_test_lib PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc
+        ${PERSISTENT_AUTH_CACHE_DIR}
+        ${CMAKE_SOURCE_DIR}/src/logging
+        ${CMAKE_INCLUDE_PATH})
+    target_compile_definitions_rsodbc(persistent_auth_cache_test_lib)
+    target_compile_options_rsodbc(persistent_auth_cache_test_lib)
+    target_link_libraries(persistent_auth_cache_test_lib PRIVATE crypt32 advapi32 bcrypt)
+endif()
+target_include_directories(${EXECUTABLE_NAME} PRIVATE ${PERSISTENT_AUTH_CACHE_DIR})
+
 # GoogleTest expands each TEST/TEST_F into its own set of COFF sections, and the
 # larger suites here (rsutil_test.cpp is several thousand tests) exceed the
 # default 65,279-section limit of the object file format, which MSVC reports as
@@ -28,7 +54,7 @@ if (MSVC)
 endif()
 
 if (WIN32)
-    target_link_libraries(${EXECUTABLE_NAME} ${GTEST_LIBRARIES} ${CMAKE_FIND_LIBRARY_PREFIXES}rsodbc64-test ${RS_STATIC_LIBS} crypto ssl)
+    target_link_libraries(${EXECUTABLE_NAME} ${GTEST_LIBRARIES} persistent_auth_cache_test_lib ${CMAKE_FIND_LIBRARY_PREFIXES}rsodbc64-test ${RS_STATIC_LIBS} crypto ssl)
     # SslModeDsnTest writes registry DSNs (odbccp32 needs legacy_stdio_definitions);
     # the fake TLS endpoint opens loopback sockets (ws2_32); SHGetFolderPath (shell32);
     # WindowsSystemStore tests use the certificate store API (crypt32).
@@ -67,6 +93,7 @@ target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/od
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam)
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam/core)
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam/plugins)
+target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam/plugins/test)
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/odbc/rsodbc/iam/http)
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/pgclient/src/interfaces/libpq)
 target_include_directories(${EXECUTABLE_NAME} PRIVATE ${CMAKE_SOURCE_DIR}/src/pgclient/src/include)

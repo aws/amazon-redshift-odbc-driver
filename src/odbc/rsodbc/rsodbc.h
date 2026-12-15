@@ -1424,6 +1424,7 @@ struct SHOWPROCEDURESFUNCTIONSResult {
 //	#define IAM_KEY_PROVIDER_NAME       "provider_name"
 #define RS_IAM_AUTH_PROFILE        "AuthProfile"
 #define RS_DISABLE_CACHE           "DisableCache"
+#define RS_ENABLE_PERSISTENT_CACHE "EnablePersistentCache"
 // #define RS_IAM_STS_ENDPOINT_URL    "StsEndpointUrl"
 #define RS_IAM_STS_CONNECTION_TIMEOUT  "StsConnectionTimeout"
 #define RS_SCOPE                       "scope"
@@ -1491,18 +1492,7 @@ struct RS_TCP_PROXY_CONN_PROPS_INFO {
     char szPassword[MAX_IDEN_LEN] = {0};
 };
 
-// explicit memory clearing using a secure zeroing
-// function that won't be optimized away by the compiler:
-static inline void rs_secure_zero(void *ptr, size_t len) {
-#ifdef _WIN32
-    SecureZeroMemory(ptr, len);
-#else
-    volatile unsigned char *p = (volatile unsigned char *)ptr;
-    while (len--) {
-        *p++ = 0;
-    }
-#endif
-}
+#include "rs_secure_zero.h"
 
 /* The certificate options that feed libpq's sslrootcert, in the order the CA file is
    resolved: the first one set wins. */

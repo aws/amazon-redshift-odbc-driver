@@ -3,6 +3,18 @@
 
 #include "../rs_iam_support.h"
 #include "IAMPluginCredentialsProvider.h"
+
+namespace Aws
+{
+namespace STS
+{
+namespace Model
+{
+    class Credentials;
+}
+}
+}
+
 namespace Redshift
 {
 namespace IamSupport
@@ -78,6 +90,39 @@ namespace IamSupport
         virtual ~IAMSamlPluginCredentialsProvider();
 
     protected:
+        /** Runs the shared assertion, STS, and SaveSettings fresh path. */
+        Aws::Auth::AWSCredentials AcquireFreshSamlCredentials();
+
+        /** Called after a successful STS exchange with the selected ARNs. */
+        virtual void OnSamlRoleSelected(
+            const rs_string& in_roleArn,
+            const rs_string& in_principalArn) noexcept;
+
+        /**
+         * @brief Reports whether returned credentials need STS expiration.
+         * @return True only while persistent caching is active.
+         */
+        virtual bool PreserveStsExpiration() const noexcept;
+
+        /**
+         * Gives derived providers one post-validation persistent-cache hook.
+         * Returning true means credentials and provider-local settings are ready.
+         */
+        virtual bool TryPersistentCache(
+            Aws::Auth::AWSCredentials& out_credentials);
+
+        /// @brief Returns the duration value used by the STS request.
+        /// @return Positive seconds, or zero when STS uses its default.
+        int GetAssumeRoleDurationSeconds() const noexcept;
+
+        /**
+         * @brief Builds SDK credentials and conditionally preserves STS expiry.
+         * @param in_credentials Successful STS response credentials.
+         * @return SDK credentials for the current provider flow.
+         */
+        Aws::Auth::AWSCredentials BuildAwsCredentialsFromSts(
+            const Aws::STS::Model::Credentials& in_credentials) const;
+
         /// @brief Disabled assignment operator to avoid warning.
         IAMSamlPluginCredentialsProvider& operator=(const IAMSamlPluginCredentialsProvider& in_adfsProvider);
 
@@ -101,7 +146,6 @@ namespace IamSupport
         /// @return Saml assertion string 
         rs_string ExtractSamlAssertion(const rs_string& in_content, const rs_string& in_pattern);
                         
-
     };
 }
 }

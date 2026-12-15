@@ -11,10 +11,22 @@
 #include <aws/sso-oidc/model/StartDeviceAuthorizationResult.h>
 #include <aws/sso-oidc/SSOOIDCClient.h>
 
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+
 namespace Redshift
 {
     namespace IamSupport
     {
+        namespace AuthCache
+        {
+            struct AuthState;
+            struct CacheRequest;
+            class PersistentAuthCacheRuntime;
+        }
+
         class BrowserIdcAuthPlugin : public NativePluginCredentialsProvider
         {
         public:
@@ -24,6 +36,25 @@ namespace Redshift
 
             // @brief Get the IdC token
             rs_string GetAuthToken() override;
+
+            /// @brief Returns expiration captured for the returned token.
+            /// @return Issuer UTC expiration in epoch milliseconds, if valid.
+            std::optional<int64_t>
+            GetReturnedTokenExpirationUtcMillis() const noexcept
+            {
+                return m_returnedTokenExpirationUtcMillis;
+            }
+
+            /// @brief Reports whether persistent caching is active for this
+            ///        connection, meaning the caller opted in, no override
+            ///        applies, and the platform supplied a runtime. Callers
+            ///        that change existing behavior for the sake of the
+            ///        persistent cache must do so only when this is true.
+            /// @return True when a persistent-cache runtime is in use.
+            bool IsPersistentCacheActive() const noexcept
+            {
+                return m_cacheRuntime != nullptr;
+            }
 
             // @brief Destructor
             ~BrowserIdcAuthPlugin();
@@ -35,9 +66,44 @@ namespace Redshift
             // @brief Build the IdC client configuration: region and HTTPS proxy
             Aws::Client::ClientConfiguration BuildIdcClientConfig(const std::string& in_region);
 
+            // @brief Gets an IdC token using browser based IdC authentication
+            virtual std::string GetIdcToken();
+
+            /// Validates one CreateToken response and captures issuer expiry.
+            rs_string ProcessCreateTokenResult(
+                const Aws::SSOOIDC::Model::CreateTokenResult &in_result);
+            /// Builds cache identity from the existing flow's effective
+            /// inputs. On failure out_reason names the ineligible input group
+            /// so an operator can tell which setting to fix; it never carries
+            /// a value.
+            bool BuildCacheRequest(AuthCache::CacheRequest &out_request,
+                                   const char *&out_reason) const;
+            /// Restores a validated token and its exact expiration.
+            bool RestoreState(AuthCache::AuthState &&io_state,
+                              rs_string &out_token);
+            /// Replaces the runtime through a protected injection seam.
+            void SetPersistentCacheRuntime(
+                std::unique_ptr<AuthCache::PersistentAuthCacheRuntime>
+                    in_runtime) noexcept;
+
         private:
+            /// Issuer expiration for the token returned to the caller.
+            std::optional<int64_t> m_returnedTokenExpirationUtcMillis;
+            /** Present only when activation and platform setup both succeed. */
+            std::unique_ptr<AuthCache::PersistentAuthCacheRuntime>
+                m_cacheRuntime;
+            /// Converts the current fresh token and expiration for storage.
+            AuthCache::AuthState BuildFreshState() const;
+            /// Tries persistence; false continues the unchanged browser flow.
+            bool TryPersistentCache(rs_string &out_token);
+            /// Securely clears the temporary fresh-token copy.
+            void ClearFreshAuthToken() noexcept;
+
             // @brief Client to call IdC functions
             std::shared_ptr<Aws::SSOOIDC::SSOOIDCClient> pIdcClient_;
+
+            /// Retained only until the coordinator finishes persistence.
+            rs_string m_freshAuthToken;
 
             // @brief Key under which this connection's client registration is cached.
             //        Covers the parameters the registration request is built from.
@@ -51,9 +117,6 @@ namespace Redshift
 
             // @brief Validate the arguments map
 	        void ValidateArgumentsMap() override;
-
-            // @brief Gets an IdC token using browser based IdC authentication
-            std::string GetIdcToken();
 
             // @brief Initialize the IdC client
             void InitializeIdcClient(const std::string& in_region);

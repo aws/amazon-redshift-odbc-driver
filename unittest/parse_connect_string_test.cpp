@@ -34,13 +34,16 @@ class ParseConnectStringTest : public ::testing::Test {
     RS_ENV_INFO env;
     RS_CONN_INFO *conn = nullptr;
 
-    void SetUp() override {
+    void CreateConnection() {
         conn = new RS_CONN_INFO(&env);
         conn->pConnectProps = new RS_CONNECT_PROPS_INFO();
         conn->pConnAttr = new RS_CONN_ATTR_INFO();
     }
 
-    void TearDown() override {
+    void DestroyConnection() {
+        if (conn == nullptr) {
+            return;
+        }
         // parseConnectString() heap-allocates these sub-structs on demand;
         // RS_CONNECT_PROPS_INFO has no destructor, so free them here to match
         // the disconnect cleanup path and keep the test leak-free under ASAN.
@@ -65,6 +68,15 @@ class ParseConnectStringTest : public ::testing::Test {
         delete conn->pConnAttr;
         delete conn->pConnectProps;
         delete conn;
+        conn = nullptr;
+    }
+
+    void SetUp() override {
+        CreateConnection();
+    }
+
+    void TearDown() override {
+        DestroyConnection();
 
         // RS_ENV_INFO allocates pEnvAttr with new in its constructor and has no
         // destructor, so the fixture's env member would leak it. Free it the
@@ -192,4 +204,56 @@ TEST_F(ParseConnectStringTest, InvalidLogLevelKeepsTheDsnLogLevel) {
         EXPECT_EQ(conn->pConnectProps->iLogLevel, 4)
             << "LogLevel=" << value << " replaced the DSN's LogLevel";
     }
+}
+
+// EnablePersistentCache is an opt-in IAM boolean that defaults to false.
+TEST_F(ParseConnectStringTest, EnablePersistentCacheDefaultsToFalse) {
+    std::string connStr = "IAM=1;plugin_name=BrowserSAML";
+    conn->parseConnectString(const_cast<char *>(connStr.c_str()), SQL_NTS,
+                             FALSE, FALSE);
+    ASSERT_NE(conn->pConnectProps->pIamProps, nullptr);
+    EXPECT_FALSE(conn->pConnectProps->pIamProps->isEnablePersistentCache);
+}
+
+TEST_F(ParseConnectStringTest, EnablePersistentCacheDoesNotSurviveHandleReset) {
+    std::string enabled = "IAM=1;plugin_name=BrowserSAML;EnablePersistentCache=1";
+    conn->parseConnectString(const_cast<char *>(enabled.c_str()), SQL_NTS,
+                             FALSE, FALSE);
+    ASSERT_NE(conn->pConnectProps->pIamProps, nullptr);
+    ASSERT_TRUE(conn->pConnectProps->pIamProps->isEnablePersistentCache);
+
+    conn->resetConnectProps();
+
+    std::string nextConnection = "IAM=1;plugin_name=BrowserSAML";
+    conn->parseConnectString(const_cast<char *>(nextConnection.c_str()),
+                             SQL_NTS, FALSE, FALSE);
+    ASSERT_NE(conn->pConnectProps->pIamProps, nullptr);
+    EXPECT_FALSE(conn->pConnectProps->pIamProps->isEnablePersistentCache);
+}
+
+TEST_F(ParseConnectStringTest, EnablePersistentCacheParsesTrueAndFalse) {
+    const struct {
+        const char *connStr;
+        bool expected;
+    } cases[] = {
+        {"IAM=1;EnablePersistentCache=1", true},
+        {"IAM=1;EnablePersistentCache=true", true},
+        {"IAM=1;enablepersistentcache=TRUE", true},
+        {"IAM=1;EnablePersistentCache=0", false},
+        {"IAM=1;EnablePersistentCache=false", false},
+        {"IAM=1;DisableCache=1", false},
+    };
+    for (const auto &testCase : cases) {
+        DestroyConnection();
+        CreateConnection();
+        ASSERT_NE(env.pEnvAttr, nullptr);
+        std::string connStr = testCase.connStr;
+        conn->parseConnectString(const_cast<char *>(connStr.c_str()), SQL_NTS,
+                                 FALSE, FALSE);
+        ASSERT_NE(conn->pConnectProps->pIamProps, nullptr) << testCase.connStr;
+        EXPECT_EQ(conn->pConnectProps->pIamProps->isEnablePersistentCache,
+                  testCase.expected)
+            << testCase.connStr;
+    }
+    EXPECT_STREQ(RS_ENABLE_PERSISTENT_CACHE, "EnablePersistentCache");
 }

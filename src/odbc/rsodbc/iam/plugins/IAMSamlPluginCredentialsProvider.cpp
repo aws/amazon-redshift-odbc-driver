@@ -62,9 +62,27 @@ AWSCredentials IAMSamlPluginCredentialsProvider::GetAWSCredentials()
     /* Validate that all required arguments for plugin are provided */
     ValidateArgumentsMap();
 
-    AWSCredentials credentials = GetAWSCredentialsWithSaml(GetSamlAssertion());
-    SaveSettings(credentials); /* cache returned credentials in IAMCredentials Holder */
+    AWSCredentials credentials;
+    if (TryPersistentCache(credentials))
+    {
+        return credentials;
+    }
+
+    return AcquireFreshSamlCredentials();
+}
+
+AWSCredentials IAMSamlPluginCredentialsProvider::AcquireFreshSamlCredentials()
+{
+    AWSCredentials credentials =
+        GetAWSCredentialsWithSaml(GetSamlAssertion());
+    SaveSettings(credentials);
     return credentials;
+}
+
+bool IAMSamlPluginCredentialsProvider::TryPersistentCache(
+    AWSCredentials&)
+{
+    return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -182,7 +200,20 @@ AWSCredentials IAMSamlPluginCredentialsProvider::GetAWSCredentialsWithSaml(
     /* Extracting additional settings such as dbUser, dbGroups, forceLowercase, autocreate */
     ExtractArgsFromSamlAssertion(rootNode);
 
-    return AssumeRoleWithSamlRequest(in_samlAssertion, roleArn, principalArn);
+    AWSCredentials credentials =
+        AssumeRoleWithSamlRequest(in_samlAssertion, roleArn, principalArn);
+    OnSamlRoleSelected(roleArn, principalArn);
+    return credentials;
+}
+
+void IAMSamlPluginCredentialsProvider::OnSamlRoleSelected(
+    const rs_string&, const rs_string&) noexcept
+{
+}
+
+bool IAMSamlPluginCredentialsProvider::PreserveStsExpiration() const noexcept
+{
+    return false;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -245,11 +276,7 @@ AWSCredentials IAMSamlPluginCredentialsProvider::AssumeRoleWithSamlRequest(
     request.SetRoleArn(in_roleArn);
     request.SetPrincipalArn(in_principalArn);
 
-    int durationSecond = 0;
-    if (m_argsMap.count(IAM_KEY_DURATION))
-    {
-        durationSecond = atoi(m_argsMap[IAM_KEY_DURATION].c_str());
-    }
+    const int durationSecond = GetAssumeRoleDurationSeconds();
 
     if (durationSecond > 0)
     {
@@ -277,10 +304,30 @@ AWSCredentials IAMSamlPluginCredentialsProvider::AssumeRoleWithSamlRequest(
 
     const Model::Credentials& credentials = outcome.GetResult().GetCredentials();
 
+    return BuildAwsCredentialsFromSts(credentials);
+}
+
+int IAMSamlPluginCredentialsProvider::GetAssumeRoleDurationSeconds() const noexcept
+{
+    const auto duration = m_argsMap.find(IAM_KEY_DURATION);
+    return duration == m_argsMap.end() ? 0 : atoi(duration->second.c_str());
+}
+
+AWSCredentials IAMSamlPluginCredentialsProvider::BuildAwsCredentialsFromSts(
+    const Model::Credentials& in_credentials) const
+{
+    if (PreserveStsExpiration())
+    {
+        return AWSCredentials(
+            in_credentials.GetAccessKeyId(),
+            in_credentials.GetSecretAccessKey(),
+            in_credentials.GetSessionToken(),
+            in_credentials.GetExpiration());
+    }
     return AWSCredentials(
-        credentials.GetAccessKeyId(),
-        credentials.GetSecretAccessKey(),
-        credentials.GetSessionToken());
+        in_credentials.GetAccessKeyId(),
+        in_credentials.GetSecretAccessKey(),
+        in_credentials.GetSessionToken());
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -297,7 +344,7 @@ rs_string IAMSamlPluginCredentialsProvider::ExtractSamlAssertion(
     if (!std::regex_search(in_content, match, expression))
     {
         RS_LOG_DEBUG("IAMCRD", "IAMSamlPluginCredentialsProvider::ExtractSamlAssertion "
-	   		"SAML assertion not found in content: %s", in_content.c_str());
+            "SAML assertion not found in response content");
         IAMUtils::ThrowConnectionExceptionWithInfo(
             "SAML assertion not found.");
     }
