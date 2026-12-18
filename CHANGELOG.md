@@ -1,6 +1,20 @@
 Changelog
 =========
 
+v2.3.2 (2026-12-18)
+---------------------
+1. Behavior Change: Changed DML statements that affect zero rows to return SQL_SUCCESS instead of SQL_NO_DATA for ODBC 2.x applications, matching the ODBC 2.x specification.
+2. Added the UseSystemTrustStore, AllowSelfSignedServerCert, and CheckCertRevocation connection options for Windows. UseSystemTrustStore (on by default) validates server certificates against the Windows trusted root stores when the root CA isn't in the bundled or configured CA file. AllowSelfSignedServerCert (off by default) accepts self-signed server certificates for development and test servers, and the driver logs a warning when it does. CheckCertRevocation (off by default) checks the server certificate chain for revocation and fails the connection if a certificate is revoked or its status can't be determined.
+3. Added the EnforceSingleStatement connection option. SQLDisconnect now also frees all statements on the connection.
+4. Added support for UseDeclareFetch with prepared statements and bound parameters.
+5. Added the EnablePersistentCache connection option (off by default) for the BrowserSAML and BrowserIdc plugins on Windows. When you enable it, sign-ins are reused across processes, so the browser doesn't open for every new connection.
+6. Improved the performance of wide-character (UTF-16) result conversion.
+7. Hardened the IAM credential cache to scope cached credentials to each connection's full credential context.
+8. Fixed an issue where the driver ignored LogLevel and LogPath settings configured for a DSN.
+9. Improved validation of compression control messages received from the server.
+10. Fixed handling of DataRow messages whose lengths don't fit the message, and removed a busy-wait.
+11. Updated the bundled CA store (root.crt): removed the eMudhra root certificates and added the latest roots from the curl.se CA bundle. Server, identity provider, or proxy certificates that chain to a removed root are no longer trusted; use CaFile or CaPath to supply your own CA file if you depend on one.
+
 v2.3.1 (2026-11-19)
 ---------------------
 1. Behavior Change: Changed the sslmode values require, prefer, and allow to validate the server certificate only when a CA file is configured or found (TrustStore, CaFile, CaPath, PGSSLROOTCERT, or the user's default root.crt), matching libpq behavior. Without a CA file, these modes encrypt the connection but don't validate the certificate.
